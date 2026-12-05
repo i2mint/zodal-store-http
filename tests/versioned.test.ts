@@ -69,15 +69,37 @@ describe('versioned writes, configured for a PUT store', () => {
     };
     return { fetch, calls };
   };
-  it('updateMethod: PUT sends PUT with If-Match', async () => {
-    const b = put(200, '{"id":"k","v":2}', { ETag: '"e2"' });
-    const p = createHttpProvider<{ id: string; v: number }>({ baseUrl: '/store', fetch: b.fetch, versioned: true, updateMethod: 'PUT' });
-    expect(await p.updateIfVersion('k', { v: 2 }, '"e1"')).toEqual({ item: { id: 'k', v: 2 }, version: '"e2"' });
-    await p.update('k', { v: 3 });
-    expect(b.calls).toEqual([{ method: 'PUT', ifMatch: '"e1"' }, { method: 'PUT', ifMatch: null }]);
+  it('updateMethod: PUT reads, merges and sends the whole item: no field is lost, also in updateMany', async () => {
+    const store = new Map<string, { id: string; a: number; b: number }>([['k', { id: 'k', a: 1, b: 1 }], ['j', { id: 'j', a: 1, b: 1 }]]);
+    const calls: { method: string; ifMatch: string | null; body?: unknown }[] = [];
+    const fetch = async (url: string, init?: RequestInit) => {
+      const id = decodeURIComponent(url.split('/').pop()!);
+      const method = init?.method ?? 'GET';
+      const ifMatch = new Headers(init?.headers).get('If-Match');
+      calls.push({ method, ifMatch, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) });
+      if (method === 'PUT') { store.set(id, JSON.parse(String(init!.body))); return new Response(null, { status: 204, headers: { ETag: '"e2"' } }); }
+      return new Response(JSON.stringify(store.get(id)), { status: 200, headers: { ETag: '"e1"' } });
+    };
+    const p = createHttpProvider<{ id: string; a: number; b: number }>({ baseUrl: '/store', fetch, versioned: true, updateMethod: 'PUT' });
+    expect(await p.updateIfVersion('k', { a: 2 }, '"e1"')).toEqual({ item: { id: 'k', a: 2, b: 1 }, version: '"e1"' });
+    await p.updateMany(['k', 'j'], { b: 9 });
+    expect([...store.values()]).toEqual([{ id: 'k', a: 2, b: 9 }, { id: 'j', a: 1, b: 9 }]);
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.ifMatch)).toEqual(['"e1"', '"e1"', '"e1"']);
+  });
+  it('under PUT, a version that is no longer current is a conflict before anything is written', async () => {
+    const calls: string[] = [];
+    const fetch = async (_u: string, init?: RequestInit) => {
+      calls.push(init?.method ?? 'GET');
+      return new Response('{"id":"k","a":1}', { status: 200, headers: { ETag: '"e5"' } });
+    };
+    const p = createHttpProvider<{ id: string; a: number }>({ baseUrl: '/store', fetch, versioned: true, updateMethod: 'PUT' });
+    const lost = await p.updateIfVersion('k', { a: 2 }, '"e1"').catch((e) => e);
+    expect(lost).toBeInstanceOf(WriteConflictError);
+    expect(lost.actual).toBe('"e5"');
+    expect(calls).toEqual(['GET']);
   });
   it('a 412 body carrying the current etag becomes WriteConflictError.actual', async () => {
-    const p = createHttpProvider({ baseUrl: '/store', fetch: put(412, JSON.stringify({ value: { id: 'k' }, etag: '"e9"' })).fetch, versioned: true, updateMethod: 'PUT' });
+    const p = createHttpProvider({ baseUrl: '/store', fetch: put(412, JSON.stringify({ value: { id: 'k' }, etag: '"e9"' })).fetch, versioned: true });
     const lost = await p.updateIfVersion('k', {}, '"e1"').catch((e) => e);
     expect(lost).toBeInstanceOf(WriteConflictError);
     expect(lost.actual).toBe('"e9"');
@@ -89,5 +111,11 @@ describe('versioned writes, configured for a PUT store', () => {
     expect(lost.actual).toBeUndefined();
     const custom = createHttpProvider({ baseUrl: '/s', fetch: put(412, 'current=7').fetch, versioned: true, conflictVersion: (_s, body) => body.split('=')[1] });
     expect(((await custom.deleteIfVersion('k', '1').catch((e) => e)) as WriteConflictError).actual).toBe('7');
+    const bad = createHttpProvider({ baseUrl: '/s', fetch: put(412, 'x').fetch, versioned: true, conflictVersion: () => { throw new Error('mine'); } });
+    await expect(bad.deleteIfVersion('k', '1')).rejects.toThrow('mine');
+    for (const body of ['null', '[1]', '"s"', '{"etag":5}']) {
+      const q = createHttpProvider({ baseUrl: '/s', fetch: put(412, body).fetch, versioned: true });
+      expect(((await q.deleteIfVersion('k', '1').catch((e) => e)) as WriteConflictError).actual).toBeUndefined();
+    }
   });
 });

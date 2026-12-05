@@ -68,10 +68,11 @@ export interface HttpProviderOptions<T> {
    */
   versioned?: boolean;
   /**
-   * The HTTP method a write uses (`update`, `updateMany` and `updateIfVersion`). Default `'PATCH'`;
-   * `'PUT'` for a store that writes `/{key}` by replacing it (enlace's store does). With `'PUT'` the
-   * body is the partial `data` as given: a backend that replaces must be sent the whole item, so
-   * `update` is then read-merge-write only when you wrap it yourself.
+   * The HTTP method a write uses (`update`, `updateMany` and `updateIfVersion`). Default `'PATCH'`.
+   * `'PUT'` is for a store that writes `/{key}` by replacing the item: since a partial `data` would
+   * delete the other fields, each write then reads the item first and sends the merged whole
+   * (`{ ...current, ...data }`), with `If-Match` when the read carried an ETag. That is one extra
+   * GET per write, and the result is read back (the reply of a PUT is not trusted to be the item).
    */
   updateMethod?: 'PATCH' | 'PUT';
   /**
@@ -169,8 +170,12 @@ function _defaultToQuery(params: GetListParams): URLSearchParams {
 /** The default `conflictVersion`: the `etag` string of a JSON 412 body, if there is one. */
 function _bodyEtag(status: number, body: string): string | undefined {
   if (status !== 412 || !body) return undefined;
-  const etag = (JSON.parse(body) as { etag?: unknown } | null)?.etag;
-  return typeof etag === 'string' ? etag : undefined;
+  try {
+    const etag = (JSON.parse(body) as { etag?: unknown } | null)?.etag;
+    return typeof etag === 'string' ? etag : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The default list-response convention. See `HttpProviderOptions.parseList`. */
@@ -294,7 +299,26 @@ export function createHttpProvider<T extends Record<string, any>>(
     return item;
   }
 
+  /** `PUT` stores: the whole item to send for a partial `data`, and the ETag it was read at. */
+  async function mergedForPut(id: string, data: Partial<T>): Promise<{ body: T; etag: string | null }> {
+    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init });
+    const current = await readJson<T>(response);
+    if (current === undefined) throw new Error(`GET ${itemUrl(id)} returned an empty body; expected the item.`);
+    return { body: { ...current, ...data }, etag: response.headers.get('ETag') };
+  }
+
   async function updateOne(id: string, data: Partial<T>): Promise<T> {
+    if (updateMethod === 'PUT') {
+      const { body, etag } = await mergedForPut(id, data);
+      await httpRequest(doFetch, {
+        method: 'PUT',
+        url: itemUrl(id),
+        init,
+        body: JSON.stringify(body),
+        headers: etag && options.versioned ? { ...jsonHeaders, 'If-Match': etag } : jsonHeaders,
+      });
+      return body;
+    }
     const response = await httpRequest(doFetch, {
       method: updateMethod,
       url: itemUrl(id),
@@ -320,12 +344,8 @@ export function createHttpProvider<T extends Record<string, any>>(
   /** 412 (If-Match failed) and 404/410 (gone) are a lost race; anything else is an error. */
   function conflictOr(err: unknown, id: string, expected: string | number): never {
     if (err instanceof HttpError && (err.status === 412 || err.status === 404 || err.status === 410)) {
-      let actual: string | undefined;
-      try {
-        actual = (options.conflictVersion ?? _bodyEtag)(err.status, err.body);
-      } catch {
-        actual = undefined; // a conflict stays a conflict whatever its body looks like
-      }
+      // A conflict stays a conflict whatever its body looks like; a `conflictVersion` of yours that throws is your bug and surfaces.
+      const actual = options.conflictVersion ? options.conflictVersion(err.status, err.body) : _bodyEtag(err.status, err.body);
       throw new WriteConflictError(id, expected, actual);
     }
     throw err;
@@ -341,17 +361,25 @@ export function createHttpProvider<T extends Record<string, any>>(
     },
     async updateIfVersion(id, data, expected) {
       let response: Response;
+      let payload: unknown = data;
+      if (updateMethod === 'PUT') {
+        // Replace semantics: send the whole item, read at the version the caller expects.
+        const read = await mergedForPut(id, data).catch((err) => conflictOr(err, id, expected));
+        if (read.etag !== null && read.etag !== String(expected)) throw new WriteConflictError(id, expected, read.etag);
+        payload = read.body;
+      }
       try {
         response = await httpRequest(doFetch, {
           method: updateMethod,
           url: itemUrl(id),
           init,
-          body: JSON.stringify(data),
+          body: JSON.stringify(payload),
           headers: { ...jsonHeaders, 'If-Match': String(expected) },
         });
       } catch (err) {
         conflictOr(err, id, expected);
       }
+      if (updateMethod === 'PUT') return versionedMethods.getVersioned(id);
       const item = await readJson<T>(response);
       const etag = response.headers.get('ETag');
       // Without the new item or ETag in the answer, read them back (one GET).
