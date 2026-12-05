@@ -175,6 +175,8 @@ createHttpProvider({
 | `toQuery` | `(params) => URLSearchParams` | see above | Query encoding for delegated params |
 | `parseList` | `(response) => {data,total}` | see above | List-response normalization |
 | `capabilities` | `Partial<ProviderCapabilities>` | all-client-side | What the server really does |
+| `updateMethod` | `'PATCH' \| 'PUT'` | `'PATCH'` | The method writes use |
+| `conflictVersion` | `(status, body) => string \| undefined` | the body's `etag` | Current version from a 412 (with `versioned`) |
 
 ### Conditional writes (ETag / If-Match)
 
@@ -185,6 +187,8 @@ const docs = createHttpProvider({ baseUrl: '/api/docs', versioned: true });
 const { item, version } = await docs.getVersioned('plan');   // version = the ETag
 await docs.updateIfVersion('plan', { lock: 'me' }, version);  // PATCH with If-Match; 412 → WriteConflictError
 ```
+
+`updateMethod: 'PUT'` sends writes as PUT for a store that writes `/{key}` (default PATCH). `toQuery` and `parseList` already shape the listing, so an ETag REST store such as enlace's is configuration: `createHttpProvider({ baseUrl, versioned: true, updateMethod: 'PUT', parseList })`. A 412 whose body carries the current `etag` (enlace's `{ value, etag }`) puts it in `WriteConflictError.actual`; `conflictVersion(status, body)` reads other shapes.
 
 A 412 (or a 404/410: the item is gone) rejects with `WriteConflictError` (named `WriteConflict`, so `isWriteConflict` from `@zodal/store` matches it), and nothing is written. Off by default: a backend that ignored `If-Match` would make every conditional write silently last-write-wins, so the capability is declared only when you say the backend supports it.
 

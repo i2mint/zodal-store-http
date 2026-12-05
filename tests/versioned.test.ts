@@ -58,3 +58,36 @@ describe('createHttpProvider({ versioned: true })', () => {
     await expect(noEtag.getVersioned('1')).rejects.toThrow(/no ETag/);
   });
 });
+
+describe('versioned writes, configured for a PUT store', () => {
+  const put = (status: number, body: string, headers: Record<string, string> = {}) => {
+    const calls: { method: string; ifMatch: string | null }[] = [];
+    const fetch = async (_url: string, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', ifMatch: h.get('If-Match') });
+      return new Response(body, { status, headers });
+    };
+    return { fetch, calls };
+  };
+  it('updateMethod: PUT sends PUT with If-Match', async () => {
+    const b = put(200, '{"id":"k","v":2}', { ETag: '"e2"' });
+    const p = createHttpProvider<{ id: string; v: number }>({ baseUrl: '/store', fetch: b.fetch, versioned: true, updateMethod: 'PUT' });
+    expect(await p.updateIfVersion('k', { v: 2 }, '"e1"')).toEqual({ item: { id: 'k', v: 2 }, version: '"e2"' });
+    await p.update('k', { v: 3 });
+    expect(b.calls).toEqual([{ method: 'PUT', ifMatch: '"e1"' }, { method: 'PUT', ifMatch: null }]);
+  });
+  it('a 412 body carrying the current etag becomes WriteConflictError.actual', async () => {
+    const p = createHttpProvider({ baseUrl: '/store', fetch: put(412, JSON.stringify({ value: { id: 'k' }, etag: '"e9"' })).fetch, versioned: true, updateMethod: 'PUT' });
+    const lost = await p.updateIfVersion('k', {}, '"e1"').catch((e) => e);
+    expect(lost).toBeInstanceOf(WriteConflictError);
+    expect(lost.actual).toBe('"e9"');
+  });
+  it('an unreadable 412 body is still a conflict, and conflictVersion can read any shape', async () => {
+    const html = createHttpProvider({ baseUrl: '/s', fetch: put(412, '<html>nope</html>').fetch, versioned: true });
+    const lost = await html.updateIfVersion('k', {}, '1').catch((e) => e);
+    expect(lost).toBeInstanceOf(WriteConflictError);
+    expect(lost.actual).toBeUndefined();
+    const custom = createHttpProvider({ baseUrl: '/s', fetch: put(412, 'current=7').fetch, versioned: true, conflictVersion: (_s, body) => body.split('=')[1] });
+    expect(((await custom.deleteIfVersion('k', '1').catch((e) => e)) as WriteConflictError).actual).toBe('7');
+  });
+});

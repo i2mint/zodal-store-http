@@ -68,6 +68,19 @@ export interface HttpProviderOptions<T> {
    */
   versioned?: boolean;
   /**
+   * The HTTP method a write uses (`update`, `updateMany` and `updateIfVersion`). Default `'PATCH'`;
+   * `'PUT'` for a store that writes `/{key}` by replacing it (enlace's store does). With `'PUT'` the
+   * body is the partial `data` as given: a backend that replaces must be sent the whole item, so
+   * `update` is then read-merge-write only when you wrap it yourself.
+   */
+  updateMethod?: 'PATCH' | 'PUT';
+  /**
+   * With `versioned`: the version a failed conditional write says is current, from the 412 answer
+   * (its body, e.g. enlace's `{ value, etag }`). Default: the body's `etag` string, else `undefined`.
+   * It becomes `WriteConflictError.actual`.
+   */
+  conflictVersion?: (status: number, body: string) => string | undefined;
+  /**
    * Encode the `getList` params the server has been declared capable of handling
    * (see `capabilities`) as a query string.
    *
@@ -153,6 +166,13 @@ function _defaultToQuery(params: GetListParams): URLSearchParams {
   return query;
 }
 
+/** The default `conflictVersion`: the `etag` string of a JSON 412 body, if there is one. */
+function _bodyEtag(status: number, body: string): string | undefined {
+  if (status !== 412 || !body) return undefined;
+  const etag = (JSON.parse(body) as { etag?: unknown } | null)?.etag;
+  return typeof etag === 'string' ? etag : undefined;
+}
+
 /** The default list-response convention. See `HttpProviderOptions.parseList`. */
 async function _defaultParseList<T>(response: Response): Promise<GetListResult<T>> {
   const payload = await readJson<ListPayload<T>>(response);
@@ -232,6 +252,7 @@ export function createHttpProvider<T extends Record<string, any>>(
   const parseList = options.parseList ?? _defaultParseList<T>;
   const capabilities: ProviderCapabilities = { ...CLIENT_SIDE_DEFAULTS, ...options.capabilities };
 
+  const updateMethod = options.updateMethod ?? 'PATCH';
   const jsonHeaders = { 'Content-Type': 'application/json' };
 
   function itemUrl(id: string): string {
@@ -275,7 +296,7 @@ export function createHttpProvider<T extends Record<string, any>>(
 
   async function updateOne(id: string, data: Partial<T>): Promise<T> {
     const response = await httpRequest(doFetch, {
-      method: 'PATCH',
+      method: updateMethod,
       url: itemUrl(id),
       init,
       body: JSON.stringify(data),
@@ -299,7 +320,13 @@ export function createHttpProvider<T extends Record<string, any>>(
   /** 412 (If-Match failed) and 404/410 (gone) are a lost race; anything else is an error. */
   function conflictOr(err: unknown, id: string, expected: string | number): never {
     if (err instanceof HttpError && (err.status === 412 || err.status === 404 || err.status === 410)) {
-      throw new WriteConflictError(id, expected, undefined);
+      let actual: string | undefined;
+      try {
+        actual = (options.conflictVersion ?? _bodyEtag)(err.status, err.body);
+      } catch {
+        actual = undefined; // a conflict stays a conflict whatever its body looks like
+      }
+      throw new WriteConflictError(id, expected, actual);
     }
     throw err;
   }
@@ -316,7 +343,7 @@ export function createHttpProvider<T extends Record<string, any>>(
       let response: Response;
       try {
         response = await httpRequest(doFetch, {
-          method: 'PATCH',
+          method: updateMethod,
           url: itemUrl(id),
           init,
           body: JSON.stringify(data),
