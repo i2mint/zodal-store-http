@@ -77,9 +77,11 @@ export interface HttpProviderOptions<T> {
    * (`{ ...current, ...data }`), with `If-Match` whenever the read carried an ETag (so two clients
    * editing different fields cannot silently overwrite each other: the loser's PUT is answered 412,
    * and `update` then reads the item again and merges onto what the other writer stored, at most
-   * `conflictRetries` times before the 412 surfaces as an `HttpError`). That is one extra GET per
-   * write, and the result is read back with one more GET (the reply of a PUT is not trusted to be
-   * the item, and the server may have set fields itself).
+   * `conflictRetries` times before it surfaces as a `WriteConflictError`; a weak ETag, which
+   * `If-Match` cannot use, is not sent). That is one extra GET per write, and the result is read
+   * back with one more GET (the reply of a PUT is not trusted to be the item, and the server may
+   * have set fields itself; if that GET fails after the write went through, the merged item sent is
+   * returned).
    */
   updateMethod?: 'PATCH' | 'PUT';
   /**
@@ -272,6 +274,9 @@ export function createHttpProvider<T extends Record<string, any>>(
 
   const updateMethod = options.updateMethod ?? 'PATCH';
   const conflictRetries = options.conflictRetries ?? DEFAULT_CONFLICT_RETRIES;
+  if (!Number.isInteger(conflictRetries) || conflictRetries < 0) {
+    throw new Error(`createHttpProvider: conflictRetries must be a whole number >= 0, got ${String(options.conflictRetries)}`);
+  }
   const jsonHeaders = { 'Content-Type': 'application/json' };
 
   function itemUrl(id: string): string {
@@ -321,24 +326,38 @@ export function createHttpProvider<T extends Record<string, any>>(
     return { body: { ...current, ...data }, etag: response.headers.get('ETag') };
   }
 
-  /** `PUT` stores: read, merge, write with `If-Match`; on 412 (a concurrent writer) start over. */
+  /**
+   * `PUT` stores: read, merge, write with `If-Match` (a strong ETag only: a weak one can never match
+   * under RFC 9110's strong comparison, and proxies that compress turn strong tags weak); on 412 with
+   * a tag sent, start over from a fresh read, as long as that read shows the item moved on.
+   */
   async function putMerged(id: string, data: Partial<T>): Promise<T> {
+    let failedTag: string | undefined;
     for (let attempt = 0; ; attempt++) {
       const { body, etag } = await mergedForPut(id, data);
+      const tag = etag && !etag.startsWith('W/') ? etag : undefined;
+      // The same tag again after a 412 means no other writer: a cache or proxy is lying, so stop.
+      if (tag !== undefined && tag === failedTag) throw new WriteConflictError(id, tag, tag);
       try {
         await httpRequest(doFetch, {
           method: 'PUT',
           url: itemUrl(id),
           init,
           body: JSON.stringify(body),
-          headers: etag ? { ...jsonHeaders, 'If-Match': etag } : jsonHeaders,
+          headers: tag ? { ...jsonHeaders, 'If-Match': tag } : jsonHeaders,
         });
       } catch (err) {
-        if (err instanceof HttpError && err.status === 412 && attempt < conflictRetries) continue;
-        throw err;
+        if (!(err instanceof HttpError && err.status === 412 && tag !== undefined)) throw err;
+        if (attempt >= conflictRetries) return conflictOr(err, id, tag);
+        failedTag = tag;
+        continue;
       }
       // The reply of a PUT is not trusted to be the item (it may be 204, or the body we sent).
-      return getOneItem(id);
+      // The write is done, though: if the read-back fails, report what we sent rather than an error.
+      return getOneItem(id).catch((err) => {
+        if (err instanceof HttpError) return body;
+        throw err;
+      });
     }
   }
 
