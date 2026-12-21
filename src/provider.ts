@@ -77,11 +77,10 @@ export interface HttpProviderOptions<T> {
    * (`{ ...current, ...data }`), with `If-Match` whenever the read carried an ETag (so two clients
    * editing different fields cannot silently overwrite each other: the loser's PUT is answered 412,
    * and `update` then reads the item again and merges onto what the other writer stored, at most
-   * `conflictRetries` times before it surfaces as a `WriteConflictError`; a weak ETag, which
-   * `If-Match` cannot use, is not sent). That is one extra GET per write, and the result is read
-   * back with one more GET (the reply of a PUT is not trusted to be the item, and the server may
-   * have set fields itself; if that GET fails after the write went through, the merged item sent is
-   * returned).
+   * `conflictRetries` times before it surfaces as a `WriteConflictError`; see `ifMatch` to turn
+   * this off). That is one extra GET per write, and the result is read back with one more GET (the
+   * reply of a PUT is not trusted to be the item, and the server may have set fields itself; if
+   * that GET fails for any reason after the write went through, the merged item sent is returned).
    */
   updateMethod?: 'PATCH' | 'PUT';
   /**
@@ -90,6 +89,14 @@ export interface HttpProviderOptions<T> {
    * `updateIfVersion` never retries: its caller named the version, so a 412 is a conflict for them.
    */
   conflictRetries?: number;
+  /**
+   * With `updateMethod: 'PUT'`: whether `update` / `updateMany` send the ETag they read as
+   * `If-Match`. `'auto'` (default) sends it, except that a weak tag (`W/"…"`) is skipped unless
+   * `versioned` is set, since a weak tag can never match under strong comparison. `'never'` is the way
+   * out for a server that sends an ETag it does not honour on PUT (a 412 on every write): writes are
+   * then last-write-wins, as before. `updateIfVersion` always sends the version its caller names.
+   */
+  ifMatch?: 'auto' | 'never';
   /**
    * With `versioned`: the version a failed conditional write says is current, from the 412 answer
    * (its body, e.g. enlace's `{ value, etag }`). Default: the body's `etag` string, else `undefined`.
@@ -274,6 +281,10 @@ export function createHttpProvider<T extends Record<string, any>>(
 
   const updateMethod = options.updateMethod ?? 'PATCH';
   const conflictRetries = options.conflictRetries ?? DEFAULT_CONFLICT_RETRIES;
+  const ifMatchMode = options.ifMatch ?? 'auto';
+  if (ifMatchMode !== 'auto' && ifMatchMode !== 'never') {
+    throw new Error(`createHttpProvider: ifMatch must be 'auto' or 'never', got ${String(options.ifMatch)}`);
+  }
   if (!Number.isInteger(conflictRetries) || conflictRetries < 0) {
     throw new Error(`createHttpProvider: conflictRetries must be a whole number >= 0, got ${String(options.conflictRetries)}`);
   }
@@ -319,25 +330,31 @@ export function createHttpProvider<T extends Record<string, any>>(
   }
 
   /** `PUT` stores: the whole item to send for a partial `data`, and the ETag it was read at. */
-  async function mergedForPut(id: string, data: Partial<T>): Promise<{ body: T; etag: string | null }> {
-    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init });
+  async function mergedForPut(id: string, data: Partial<T>, fresh = false): Promise<{ body: T; etag: string | null }> {
+    // After a 412 the read must not come from a cache that still holds the tag that just failed.
+    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init: fresh ? { ...init, cache: 'no-cache' } : init });
     const current = await readJson<T>(response);
     if (current === undefined) throw new Error(`GET ${itemUrl(id)} returned an empty body; expected the item.`);
     return { body: { ...current, ...data }, etag: response.headers.get('ETag') };
   }
 
+  /** The ETag a `PUT` update sends as `If-Match`, or undefined. */
+  function putTag(etag: string | null): string | undefined {
+    if (ifMatchMode === 'never' || !etag) return undefined;
+    return etag.startsWith('W/') && !options.versioned ? undefined : etag;
+  }
+
   /**
-   * `PUT` stores: read, merge, write with `If-Match` (a strong ETag only: a weak one can never match
-   * under RFC 9110's strong comparison, and proxies that compress turn strong tags weak); on 412 with
-   * a tag sent, start over from a fresh read, as long as that read shows the item moved on.
+   * `PUT` stores: read, merge, write with `If-Match`; on 412 with a tag sent, start over from a
+   * fresh read, as long as that read shows the item moved on (the same tag again means no other
+   * writer: a cache or a server that does not honour If-Match, so the 412 itself is thrown).
    */
   async function putMerged(id: string, data: Partial<T>): Promise<T> {
-    let failedTag: string | undefined;
+    let failed: { tag: string; error: HttpError } | undefined;
     for (let attempt = 0; ; attempt++) {
-      const { body, etag } = await mergedForPut(id, data);
-      const tag = etag && !etag.startsWith('W/') ? etag : undefined;
-      // The same tag again after a 412 means no other writer: a cache or proxy is lying, so stop.
-      if (tag !== undefined && tag === failedTag) throw new WriteConflictError(id, tag, tag);
+      const { body, etag } = await mergedForPut(id, data, attempt > 0);
+      const tag = putTag(etag);
+      if (tag !== undefined && failed?.tag === tag) throw failed.error;
       try {
         await httpRequest(doFetch, {
           method: 'PUT',
@@ -349,15 +366,12 @@ export function createHttpProvider<T extends Record<string, any>>(
       } catch (err) {
         if (!(err instanceof HttpError && err.status === 412 && tag !== undefined)) throw err;
         if (attempt >= conflictRetries) return conflictOr(err, id, tag);
-        failedTag = tag;
+        failed = { tag, error: err };
         continue;
       }
       // The reply of a PUT is not trusted to be the item (it may be 204, or the body we sent).
       // The write is done, though: if the read-back fails, report what we sent rather than an error.
-      return getOneItem(id).catch((err) => {
-        if (err instanceof HttpError) return body;
-        throw err;
-      });
+      return getOneItem(id).catch(() => body);
     }
   }
 

@@ -216,18 +216,57 @@ describe('PUT update without `versioned`: no lost update between two writers', (
       return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: '"same"' } });
     };
     const err = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 }).catch((e) => e);
-    expect(err).toBeInstanceOf(WriteConflictError);
+    // Not a lost race, so not a WriteConflictError: the server's own 412 comes through.
+    expect(err).not.toBeInstanceOf(WriteConflictError);
+    expect(err.status).toBe(412);
     expect(puts).toBe(1);
   });
 
-  it('when the read-back fails after the write went through, the merged item sent is returned', async () => {
-    let puts = 0;
+  it('ifMatch: never is the way out for a server that sends a tag it does not honour on PUT', async () => {
+    const calls: (string | null)[] = [];
     const fetch = async (_u: string, init?: RequestInit) => {
-      if (init?.method === 'PUT') { puts++; return new Response(null, { status: 204 }); }
-      return puts ? new Response('gone', { status: 404 }) : new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+      if (init?.method === 'PUT') {
+        const m = new Headers(init.headers).get('If-Match');
+        calls.push(m);
+        return m ? new Response('no', { status: 412 }) : new Response(null, { status: 204 });
+      }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: '"a-gzip"' } });
     };
-    const out = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 });
-    expect(out).toMatchObject({ a: 2, b: 1 });
+    await expect(createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 })).rejects.toMatchObject({ status: 412 });
+    await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT', ifMatch: 'never' }).update('k', { a: 2 });
+    expect(calls.at(-1)).toBeNull();
+    expect(() => createHttpProvider({ baseUrl: '/s', ifMatch: 'always' as never })).toThrow(/ifMatch/);
+  });
+
+  it('with versioned, a weak tag is sent as read (the caller said the server honours If-Match)', async () => {
+    const calls: (string | null)[] = [];
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { calls.push(new Headers(init.headers).get('If-Match')); return new Response(null, { status: 204 }); }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: 'W/"x"' } });
+    };
+    await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT', versioned: true }).update('k', { a: 2 });
+    expect(calls).toEqual(['W/"x"']);
+  });
+
+  it('the read after a 412 bypasses the HTTP cache', async () => {
+    const caches: (string | undefined)[] = [];
+    let once = true;
+    const s = etagStore(() => { if (once) { once = false; s.write({ b: 7 }); } });
+    const fetch = async (u: string, init?: RequestInit) => { if ((init?.method ?? 'GET') === 'GET') caches.push(init?.cache); return s.fetch(u, init); };
+    await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 });
+    expect(caches.slice(0, 2)).toEqual([undefined, 'no-cache']);
+  });
+
+  it('when the read-back fails for any reason after the write went through, the merged item sent is returned', async () => {
+    for (const failure of [() => new Response('gone', { status: 404 }), () => { throw new TypeError('network down'); }]) {
+      let puts = 0;
+      const fetch = async (_u: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') { puts++; return new Response(null, { status: 204 }); }
+        return puts ? failure() : new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+      };
+      const out = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 });
+      expect(out).toMatchObject({ a: 2, b: 1 });
+    }
   });
 
   it('refuses a conflictRetries that is not a whole number >= 0', () => {
