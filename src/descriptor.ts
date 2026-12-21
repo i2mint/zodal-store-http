@@ -136,6 +136,9 @@ export const descriptor = defineProviderDescriptor({
     toQuery: fn<(params: GetListParams) => URLSearchParams>('Encode delegated list params as a query string; supply in code.'),
     parseList: fn<(response: Response) => GetListResult<any> | Promise<GetListResult<any>>>('Normalize a list response to { data, total }; supply in code.'),
     versioned: z.boolean().optional().meta({ description: 'The backend sends ETags and honours If-Match (412 on mismatch): adds getVersioned / updateIfVersion / deleteIfVersion. Default: false.' }),
+    updateMethod: z.enum(['PATCH', 'PUT']).optional().meta({ description: "The method writes use. 'PUT' reads the item, merges and sends the whole (for a store that replaces). Default: 'PATCH'." }),
+    conflictRetries: z.number().int().min(0).optional().meta({ description: 'With PUT: re-read and re-merge this many times after a 412 (another writer got in first). Default: 3.' }),
+    ifMatch: z.enum(['auto', 'never']).optional().meta({ description: "With PUT: send the ETag read as If-Match ('auto', default) or never (a server that sends an ETag it does not honour on PUT)." }),
     capabilities: serverCapabilities,
   }),
   // `versioned` is declared structurally, as the provider does: older @zodal/store lacks the field.

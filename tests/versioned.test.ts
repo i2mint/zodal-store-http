@@ -119,3 +119,170 @@ describe('versioned writes, configured for a PUT store', () => {
     }
   });
 });
+
+describe('PUT update without `versioned`: no lost update between two writers', () => {
+  type Row = { id: string; a: number; b: number; updatedAt: number };
+  /** An ETag store with PUT replace semantics; `beforePut` runs between a client's read and its write. */
+  function etagStore(beforePut?: () => void) {
+    let row: Row = { id: 'k', a: 1, b: 1, updatedAt: 0 };
+    let rev = 1;
+    const calls: { method: string; ifMatch: string | null }[] = [];
+    const fetch = async (_url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const ifMatch = new Headers(init?.headers).get('If-Match');
+      calls.push({ method, ifMatch });
+      if (method === 'PUT') {
+        beforePut?.();
+        if (ifMatch !== null && ifMatch !== `"r${rev}"`) return new Response('stale', { status: 412 });
+        row = { ...JSON.parse(String(init!.body)), updatedAt: ++rev * 10 };
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify(row), { status: 200, headers: { ETag: `"r${rev}"` } });
+    };
+    return { fetch, calls, read: () => row, write: (r: Partial<Row>) => { row = { ...row, ...r }; rev++; } };
+  }
+
+  it('sends If-Match whenever the read carried an ETag, versioned or not', async () => {
+    const s = etagStore();
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT' });
+    await p.update('k', { a: 2 });
+    expect(s.calls.filter((c) => c.method === 'PUT').map((c) => c.ifMatch)).toEqual(['"r1"']);
+  });
+
+  it('two writers on different fields keep both edits: the loser re-reads and re-merges', async () => {
+    let once = true;
+    const s = etagStore(() => { if (once) { once = false; s.write({ b: 7 }); } }); // the other writer lands first
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT' });
+    await p.update('k', { a: 2 });
+    expect(s.read()).toMatchObject({ a: 2, b: 7 });
+    expect(s.calls.filter((c) => c.method === 'PUT')).toHaveLength(2);
+  });
+
+  it('returns the item read back, with the fields the server set itself', async () => {
+    const s = etagStore();
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT' });
+    expect((await p.update('k', { a: 2 })).updatedAt).toBe(20);
+  });
+
+  it('gives up after conflictRetries and surfaces the 412', async () => {
+    const s = etagStore(() => s.write({ b: Math.random() })); // someone always gets in first
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT', conflictRetries: 1 });
+    const lost = await p.update('k', { a: 2 }).catch((e) => e);
+    expect(lost).toBeInstanceOf(WriteConflictError); // what isWriteConflict from @zodal/store matches
+    expect(s.calls.filter((c) => c.method === 'PUT')).toHaveLength(2);
+  });
+
+  it('retries three times by default (four PUTs), and updateMany re-merges each item', async () => {
+    const s = etagStore(() => s.write({ b: Math.random() }));
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT' });
+    await expect(p.update('k', { a: 2 })).rejects.toBeInstanceOf(WriteConflictError);
+    expect(s.calls.filter((c) => c.method === 'PUT')).toHaveLength(4);
+    let once = true;
+    const s2 = etagStore(() => { if (once) { once = false; s2.write({ b: 5 }); } });
+    const p2 = createHttpProvider<Row>({ baseUrl: '/s', fetch: s2.fetch, updateMethod: 'PUT' });
+    await p2.updateMany(['k'], { a: 3 });
+    expect(s2.read()).toMatchObject({ a: 3, b: 5 });
+  });
+
+  it('a weak ETag is not sent as If-Match (it could never match), so the write goes through', async () => {
+    const calls: (string | null)[] = [];
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        const m = new Headers(init.headers).get('If-Match');
+        calls.push(m);
+        return m ? new Response('no', { status: 412 }) : new Response(null, { status: 204 });
+      }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: 'W/"x"' } });
+    };
+    await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 });
+    expect(calls).toEqual([null]);
+  });
+
+  it('a 412 with no If-Match sent is not a race: no retry', async () => {
+    let puts = 0;
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { puts++; return new Response('precondition', { status: 412 }); }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+    };
+    const err = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 }).catch((e) => e);
+    expect(err.status).toBe(412);
+    expect(puts).toBe(1);
+  });
+
+  it('the same ETag after a 412 means no other writer: stops at once', async () => {
+    let puts = 0;
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { puts++; return new Response('no', { status: 412 }); }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: '"same"' } });
+    };
+    const err = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 }).catch((e) => e);
+    // Not a lost race, so not a WriteConflictError: the server's own 412 comes through.
+    expect(err).not.toBeInstanceOf(WriteConflictError);
+    expect(err.status).toBe(412);
+    expect(puts).toBe(1);
+  });
+
+  it('ifMatch: never is the way out for a server that sends a tag it does not honour on PUT', async () => {
+    const calls: (string | null)[] = [];
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        const m = new Headers(init.headers).get('If-Match');
+        calls.push(m);
+        return m ? new Response('no', { status: 412 }) : new Response(null, { status: 204 });
+      }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: '"a-gzip"' } });
+    };
+    await expect(createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 })).rejects.toMatchObject({ status: 412 });
+    await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT', ifMatch: 'never' }).update('k', { a: 2 });
+    expect(calls.at(-1)).toBeNull();
+    expect(() => createHttpProvider({ baseUrl: '/s', ifMatch: 'always' as never })).toThrow(/ifMatch/);
+  });
+
+  it('with versioned, a weak tag is sent as read (the caller said the server honours If-Match)', async () => {
+    const calls: (string | null)[] = [];
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { calls.push(new Headers(init.headers).get('If-Match')); return new Response(null, { status: 204 }); }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: 'W/"x"' } });
+    };
+    await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT', versioned: true }).update('k', { a: 2 });
+    expect(calls).toEqual(['W/"x"']);
+  });
+
+  it('the read after a 412 bypasses the HTTP cache', async () => {
+    const caches: (string | undefined)[] = [];
+    let once = true;
+    const s = etagStore(() => { if (once) { once = false; s.write({ b: 7 }); } });
+    const fetch = async (u: string, init?: RequestInit) => { if ((init?.method ?? 'GET') === 'GET') caches.push(init?.cache); return s.fetch(u, init); };
+    await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 });
+    expect(caches.slice(0, 2)).toEqual([undefined, 'no-cache']);
+  });
+
+  it('when the read-back fails for any reason after the write went through, the merged item sent is returned', async () => {
+    for (const failure of [() => new Response('gone', { status: 404 }), () => { throw new TypeError('network down'); }]) {
+      let puts = 0;
+      const fetch = async (_u: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') { puts++; return new Response(null, { status: 204 }); }
+        return puts ? failure() : new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+      };
+      const out = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 });
+      expect(out).toMatchObject({ a: 2, b: 1 });
+    }
+  });
+
+  it('refuses a conflictRetries that is not a whole number >= 0', () => {
+    for (const bad of [-1, 1.5, NaN, Infinity]) {
+      expect(() => createHttpProvider({ baseUrl: '/s', conflictRetries: bad, updateMethod: 'PUT' })).toThrow(/conflictRetries/);
+    }
+  });
+
+  it('a store without ETags still works (no If-Match, last write wins as before)', async () => {
+    const calls: (string | null)[] = [];
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { calls.push(new Headers(init.headers).get('If-Match')); return new Response(null, { status: 204 }); }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+    };
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' });
+    await p.update('k', { a: 2 });
+    expect(calls).toEqual([null]);
+  });
+});

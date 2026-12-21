@@ -40,6 +40,9 @@ import {
 } from './http.js';
 import { CLIENT_SIDE_DEFAULTS } from './capabilities.js';
 
+/** How often a `PUT` update re-reads and re-merges after a 412, unless `conflictRetries` says otherwise. */
+const DEFAULT_CONFLICT_RETRIES = 3;
+
 /** What a list endpoint may hand back, before `parseList` normalizes it. */
 type ListPayload<T> = T[] | { data: T[]; total?: number };
 
@@ -71,10 +74,29 @@ export interface HttpProviderOptions<T> {
    * The HTTP method a write uses (`update`, `updateMany` and `updateIfVersion`). Default `'PATCH'`.
    * `'PUT'` is for a store that writes `/{key}` by replacing the item: since a partial `data` would
    * delete the other fields, each write then reads the item first and sends the merged whole
-   * (`{ ...current, ...data }`), with `If-Match` when the read carried an ETag. That is one extra
-   * GET per write, and the result is read back (the reply of a PUT is not trusted to be the item).
+   * (`{ ...current, ...data }`), with `If-Match` whenever the read carried an ETag (so two clients
+   * editing different fields cannot silently overwrite each other: the loser's PUT is answered 412,
+   * and `update` then reads the item again and merges onto what the other writer stored, at most
+   * `conflictRetries` times before it surfaces as a `WriteConflictError`; see `ifMatch` to turn
+   * this off). That is one extra GET per write, and the result is read back with one more GET (the
+   * reply of a PUT is not trusted to be the item, and the server may have set fields itself; if
+   * that GET fails for any reason after the write went through, the merged item sent is returned).
    */
   updateMethod?: 'PATCH' | 'PUT';
+  /**
+   * With `updateMethod: 'PUT'`: how many times `update` / `updateMany` re-read and re-merge after the
+   * server answers 412 to its `If-Match` write (another client got in between). Default: 3.
+   * `updateIfVersion` never retries: its caller named the version, so a 412 is a conflict for them.
+   */
+  conflictRetries?: number;
+  /**
+   * With `updateMethod: 'PUT'`: whether `update` / `updateMany` send the ETag they read as
+   * `If-Match`. `'auto'` (default) sends it, except that a weak tag (`W/"…"`) is skipped unless
+   * `versioned` is set, since a weak tag can never match under strong comparison. `'never'` is the way
+   * out for a server that sends an ETag it does not honour on PUT (a 412 on every write): writes are
+   * then last-write-wins, as before. `updateIfVersion` always sends the version its caller names.
+   */
+  ifMatch?: 'auto' | 'never';
   /**
    * With `versioned`: the version a failed conditional write says is current, from the 412 answer
    * (its body, e.g. enlace's `{ value, etag }`). Default: the body's `etag` string, else `undefined`.
@@ -258,6 +280,14 @@ export function createHttpProvider<T extends Record<string, any>>(
   const capabilities: ProviderCapabilities = { ...CLIENT_SIDE_DEFAULTS, ...options.capabilities };
 
   const updateMethod = options.updateMethod ?? 'PATCH';
+  const conflictRetries = options.conflictRetries ?? DEFAULT_CONFLICT_RETRIES;
+  const ifMatchMode = options.ifMatch ?? 'auto';
+  if (ifMatchMode !== 'auto' && ifMatchMode !== 'never') {
+    throw new Error(`createHttpProvider: ifMatch must be 'auto' or 'never', got ${String(options.ifMatch)}`);
+  }
+  if (!Number.isInteger(conflictRetries) || conflictRetries < 0) {
+    throw new Error(`createHttpProvider: conflictRetries must be a whole number >= 0, got ${String(options.conflictRetries)}`);
+  }
   const jsonHeaders = { 'Content-Type': 'application/json' };
 
   function itemUrl(id: string): string {
@@ -300,25 +330,53 @@ export function createHttpProvider<T extends Record<string, any>>(
   }
 
   /** `PUT` stores: the whole item to send for a partial `data`, and the ETag it was read at. */
-  async function mergedForPut(id: string, data: Partial<T>): Promise<{ body: T; etag: string | null }> {
-    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init });
+  async function mergedForPut(id: string, data: Partial<T>, fresh = false): Promise<{ body: T; etag: string | null }> {
+    // After a 412 the read must not come from a cache that still holds the tag that just failed.
+    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init: fresh ? { ...init, cache: 'no-cache' } : init });
     const current = await readJson<T>(response);
     if (current === undefined) throw new Error(`GET ${itemUrl(id)} returned an empty body; expected the item.`);
     return { body: { ...current, ...data }, etag: response.headers.get('ETag') };
   }
 
-  async function updateOne(id: string, data: Partial<T>): Promise<T> {
-    if (updateMethod === 'PUT') {
-      const { body, etag } = await mergedForPut(id, data);
-      await httpRequest(doFetch, {
-        method: 'PUT',
-        url: itemUrl(id),
-        init,
-        body: JSON.stringify(body),
-        headers: etag && options.versioned ? { ...jsonHeaders, 'If-Match': etag } : jsonHeaders,
-      });
-      return body;
+  /** The ETag a `PUT` update sends as `If-Match`, or undefined. */
+  function putTag(etag: string | null): string | undefined {
+    if (ifMatchMode === 'never' || !etag) return undefined;
+    return etag.startsWith('W/') && !options.versioned ? undefined : etag;
+  }
+
+  /**
+   * `PUT` stores: read, merge, write with `If-Match`; on 412 with a tag sent, start over from a
+   * fresh read, as long as that read shows the item moved on (the same tag again means no other
+   * writer: a cache or a server that does not honour If-Match, so the 412 itself is thrown).
+   */
+  async function putMerged(id: string, data: Partial<T>): Promise<T> {
+    let failed: { tag: string; error: HttpError } | undefined;
+    for (let attempt = 0; ; attempt++) {
+      const { body, etag } = await mergedForPut(id, data, attempt > 0);
+      const tag = putTag(etag);
+      if (tag !== undefined && failed?.tag === tag) throw failed.error;
+      try {
+        await httpRequest(doFetch, {
+          method: 'PUT',
+          url: itemUrl(id),
+          init,
+          body: JSON.stringify(body),
+          headers: tag ? { ...jsonHeaders, 'If-Match': tag } : jsonHeaders,
+        });
+      } catch (err) {
+        if (!(err instanceof HttpError && err.status === 412 && tag !== undefined)) throw err;
+        if (attempt >= conflictRetries) return conflictOr(err, id, tag);
+        failed = { tag, error: err };
+        continue;
+      }
+      // The reply of a PUT is not trusted to be the item (it may be 204, or the body we sent).
+      // The write is done, though: if the read-back fails, report what we sent rather than an error.
+      return getOneItem(id).catch(() => body);
     }
+  }
+
+  async function updateOne(id: string, data: Partial<T>): Promise<T> {
+    if (updateMethod === 'PUT') return putMerged(id, data);
     const response = await httpRequest(doFetch, {
       method: updateMethod,
       url: itemUrl(id),
