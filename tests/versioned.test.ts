@@ -119,3 +119,66 @@ describe('versioned writes, configured for a PUT store', () => {
     }
   });
 });
+
+describe('PUT update without `versioned`: no lost update between two writers', () => {
+  type Row = { id: string; a: number; b: number; updatedAt: number };
+  /** An ETag store with PUT replace semantics; `beforePut` runs between a client's read and its write. */
+  function etagStore(beforePut?: () => void) {
+    let row: Row = { id: 'k', a: 1, b: 1, updatedAt: 0 };
+    let rev = 1;
+    const calls: { method: string; ifMatch: string | null }[] = [];
+    const fetch = async (_url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const ifMatch = new Headers(init?.headers).get('If-Match');
+      calls.push({ method, ifMatch });
+      if (method === 'PUT') {
+        beforePut?.();
+        if (ifMatch !== null && ifMatch !== `"r${rev}"`) return new Response('stale', { status: 412 });
+        row = { ...JSON.parse(String(init!.body)), updatedAt: ++rev * 10 };
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify(row), { status: 200, headers: { ETag: `"r${rev}"` } });
+    };
+    return { fetch, calls, read: () => row, write: (r: Partial<Row>) => { row = { ...row, ...r }; rev++; } };
+  }
+
+  it('sends If-Match whenever the read carried an ETag, versioned or not', async () => {
+    const s = etagStore();
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT' });
+    await p.update('k', { a: 2 });
+    expect(s.calls.filter((c) => c.method === 'PUT').map((c) => c.ifMatch)).toEqual(['"r1"']);
+  });
+
+  it('two writers on different fields keep both edits: the loser re-reads and re-merges', async () => {
+    let once = true;
+    const s = etagStore(() => { if (once) { once = false; s.write({ b: 7 }); } }); // the other writer lands first
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT' });
+    await p.update('k', { a: 2 });
+    expect(s.read()).toMatchObject({ a: 2, b: 7 });
+    expect(s.calls.filter((c) => c.method === 'PUT')).toHaveLength(2);
+  });
+
+  it('returns the item read back, with the fields the server set itself', async () => {
+    const s = etagStore();
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT' });
+    expect((await p.update('k', { a: 2 })).updatedAt).toBe(20);
+  });
+
+  it('gives up after conflictRetries and surfaces the 412', async () => {
+    const s = etagStore(() => s.write({ b: Math.random() })); // someone always gets in first
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch: s.fetch, updateMethod: 'PUT', conflictRetries: 1 });
+    await expect(p.update('k', { a: 2 })).rejects.toMatchObject({ status: 412 });
+    expect(s.calls.filter((c) => c.method === 'PUT')).toHaveLength(2);
+  });
+
+  it('a store without ETags still works (no If-Match, last write wins as before)', async () => {
+    const calls: (string | null)[] = [];
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { calls.push(new Headers(init.headers).get('If-Match')); return new Response(null, { status: 204 }); }
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+    };
+    const p = createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' });
+    await p.update('k', { a: 2 });
+    expect(calls).toEqual([null]);
+  });
+});

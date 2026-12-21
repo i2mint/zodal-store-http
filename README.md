@@ -176,6 +176,7 @@ createHttpProvider({
 | `parseList` | `(response) => {data,total}` | see above | List-response normalization |
 | `capabilities` | `Partial<ProviderCapabilities>` | all-client-side | What the server really does |
 | `updateMethod` | `'PATCH' \| 'PUT'` | `'PATCH'` | The method writes use |
+| `conflictRetries` | `number` | `3` | With `PUT`: re-read and re-merge this many times after a 412 |
 | `conflictVersion` | `(status, body) => string \| undefined` | the body's `etag` | Current version from a 412 (with `versioned`) |
 
 ### Conditional writes (ETag / If-Match)
@@ -188,7 +189,7 @@ const { item, version } = await docs.getVersioned('plan');   // version = the ET
 await docs.updateIfVersion('plan', { lock: 'me' }, version);  // PATCH with If-Match; 412 → WriteConflictError
 ```
 
-`updateMethod: 'PUT'` sends writes as PUT for a store that writes `/{key}` by replacing it (default PATCH): each write reads the item first and sends the merged whole, so no field is lost (one extra GET). `toQuery` and `parseList` already shape the listing, so an ETag REST store that answers like this (item JSON plus an `ETag` header, 412 on a stale `If-Match`) is configuration: `createHttpProvider({ baseUrl, versioned: true, updateMethod: 'PUT', parseList })`. A 412 whose body carries the current `etag` (e.g. `{ value, etag }`) puts it in `WriteConflictError.actual`; `conflictVersion(status, body)` reads other shapes.
+`updateMethod: 'PUT'` sends writes as PUT for a store that writes `/{key}` by replacing it (default PATCH): each write reads the item first and sends the merged whole, so no field is lost (one extra GET), with `If-Match` whenever the read carried an ETag, versioned or not: if another client wrote in between, the 412 makes `update` re-read and re-merge (up to `conflictRetries` times, default 3) instead of overwriting their edit, and the result is read back (one more GET). `toQuery` and `parseList` already shape the listing, so an ETag REST store that answers like this (item JSON plus an `ETag` header, 412 on a stale `If-Match`) is configuration: `createHttpProvider({ baseUrl, versioned: true, updateMethod: 'PUT', parseList })`. A 412 whose body carries the current `etag` (e.g. `{ value, etag }`) puts it in `WriteConflictError.actual`; `conflictVersion(status, body)` reads other shapes.
 
 A 412 (or a 404/410: the item is gone) rejects with `WriteConflictError` (named `WriteConflict`, so `isWriteConflict` from `@zodal/store` matches it), and nothing is written. Off by default: a backend that ignored `If-Match` would make every conditional write silently last-write-wins, so the capability is declared only when you say the backend supports it.
 

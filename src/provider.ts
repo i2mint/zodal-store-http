@@ -40,6 +40,9 @@ import {
 } from './http.js';
 import { CLIENT_SIDE_DEFAULTS } from './capabilities.js';
 
+/** How often a `PUT` update re-reads and re-merges after a 412, unless `conflictRetries` says otherwise. */
+const DEFAULT_CONFLICT_RETRIES = 3;
+
 /** What a list endpoint may hand back, before `parseList` normalizes it. */
 type ListPayload<T> = T[] | { data: T[]; total?: number };
 
@@ -71,10 +74,20 @@ export interface HttpProviderOptions<T> {
    * The HTTP method a write uses (`update`, `updateMany` and `updateIfVersion`). Default `'PATCH'`.
    * `'PUT'` is for a store that writes `/{key}` by replacing the item: since a partial `data` would
    * delete the other fields, each write then reads the item first and sends the merged whole
-   * (`{ ...current, ...data }`), with `If-Match` when the read carried an ETag. That is one extra
-   * GET per write, and the result is read back (the reply of a PUT is not trusted to be the item).
+   * (`{ ...current, ...data }`), with `If-Match` whenever the read carried an ETag (so two clients
+   * editing different fields cannot silently overwrite each other: the loser's PUT is answered 412,
+   * and `update` then reads the item again and merges onto what the other writer stored, at most
+   * `conflictRetries` times before the 412 surfaces as an `HttpError`). That is one extra GET per
+   * write, and the result is read back with one more GET (the reply of a PUT is not trusted to be
+   * the item, and the server may have set fields itself).
    */
   updateMethod?: 'PATCH' | 'PUT';
+  /**
+   * With `updateMethod: 'PUT'`: how many times `update` / `updateMany` re-read and re-merge after the
+   * server answers 412 to its `If-Match` write (another client got in between). Default: 3.
+   * `updateIfVersion` never retries: its caller named the version, so a 412 is a conflict for them.
+   */
+  conflictRetries?: number;
   /**
    * With `versioned`: the version a failed conditional write says is current, from the 412 answer
    * (its body, e.g. enlace's `{ value, etag }`). Default: the body's `etag` string, else `undefined`.
@@ -258,6 +271,7 @@ export function createHttpProvider<T extends Record<string, any>>(
   const capabilities: ProviderCapabilities = { ...CLIENT_SIDE_DEFAULTS, ...options.capabilities };
 
   const updateMethod = options.updateMethod ?? 'PATCH';
+  const conflictRetries = options.conflictRetries ?? DEFAULT_CONFLICT_RETRIES;
   const jsonHeaders = { 'Content-Type': 'application/json' };
 
   function itemUrl(id: string): string {
@@ -307,18 +321,29 @@ export function createHttpProvider<T extends Record<string, any>>(
     return { body: { ...current, ...data }, etag: response.headers.get('ETag') };
   }
 
-  async function updateOne(id: string, data: Partial<T>): Promise<T> {
-    if (updateMethod === 'PUT') {
+  /** `PUT` stores: read, merge, write with `If-Match`; on 412 (a concurrent writer) start over. */
+  async function putMerged(id: string, data: Partial<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
       const { body, etag } = await mergedForPut(id, data);
-      await httpRequest(doFetch, {
-        method: 'PUT',
-        url: itemUrl(id),
-        init,
-        body: JSON.stringify(body),
-        headers: etag && options.versioned ? { ...jsonHeaders, 'If-Match': etag } : jsonHeaders,
-      });
-      return body;
+      try {
+        await httpRequest(doFetch, {
+          method: 'PUT',
+          url: itemUrl(id),
+          init,
+          body: JSON.stringify(body),
+          headers: etag ? { ...jsonHeaders, 'If-Match': etag } : jsonHeaders,
+        });
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 412 && attempt < conflictRetries) continue;
+        throw err;
+      }
+      // The reply of a PUT is not trusted to be the item (it may be 204, or the body we sent).
+      return getOneItem(id);
     }
+  }
+
+  async function updateOne(id: string, data: Partial<T>): Promise<T> {
+    if (updateMethod === 'PUT') return putMerged(id, data);
     const response = await httpRequest(doFetch, {
       method: updateMethod,
       url: itemUrl(id),
