@@ -14,7 +14,7 @@ export { createHttpBlobProvider } from './blob-provider.js';
 export type { HttpBlobProviderOptions, UploadTarget, ContentWriteOptions } from './blob-provider.js';
 
 // HTTP plumbing (injectable fetch, informative errors)
-export { HttpError } from './http.js';
+export { HttpError, HttpNotFoundError } from './http.js';
 export type { FetchLike } from './http.js';
 
 // Provider descriptors (a backend menu: list, configure, check, create by name)

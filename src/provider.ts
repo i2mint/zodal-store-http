@@ -34,6 +34,7 @@ import {
   joinUrl,
   readJson,
   HttpError,
+  HttpNotFoundError,
   resolveFetch,
   withQuery,
   type FetchLike,
@@ -264,7 +265,7 @@ const _isRefused = (err: unknown): boolean => _hasStatus(err, 400, 422);
 const _isEmptyFilter = (filter: FilterExpression): boolean => 'and' in filter && filter.and.every(_isEmptyFilter);
 
 /**
- * Run one request per id in parallel, skipping ids the server answers 404 for.
+ * Run one request per id in parallel, skipping ids the server answers 404 or 410 for.
  *
  * The bulk half of the DataProvider contract: ids with no item are skipped, while any
  * other failure (403, 500, network) still rejects — with the first such error, in id
@@ -275,7 +276,7 @@ async function _eachSkippingMissing<R>(ids: string[], op: (id: string) => Promis
   const done: R[] = [];
   for (const result of settled) {
     if (result.status === 'fulfilled') done.push(result.value);
-    else if (!(result.reason instanceof HttpError && result.reason.status === 404)) {
+    else if (!(result.reason instanceof HttpNotFoundError)) {
       throw result.reason;
     }
   }
@@ -567,8 +568,17 @@ export function createHttpProvider<T extends Record<string, any>>(
     return rows;
   }
 
+  /** A request on one item's URL; the server's 404 or 410 there says that no item has this id. */
+  async function itemRequest(id: string, args: Omit<Parameters<typeof httpRequest>[1], 'url'>): Promise<Response> {
+    try {
+      return await httpRequest(doFetch, { ...args, url: itemUrl(id) });
+    } catch (err) {
+      throw _hasStatus(err, 404, 410) ? new HttpNotFoundError(id, err as HttpError) : err;
+    }
+  }
+
   async function getOneItem(id: string): Promise<T> {
-    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init });
+    const response = await itemRequest(id, { method: 'GET', init });
     const item = await readJson<T>(response);
     if (item === undefined) {
       throw new Error(`GET ${itemUrl(id)} returned an empty body; expected the item.`);
@@ -581,7 +591,7 @@ export function createHttpProvider<T extends Record<string, any>>(
     // After a 412 the read must not come from a cache that still holds the tag that just failed.
     // The caller's own stricter mode stays.
     const isStricter = init?.cache === 'no-store' || init?.cache === 'reload';
-    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init: fresh && !isStricter ? { ...init, cache: 'no-cache' } : init });
+    const response = await itemRequest(id, { method: 'GET', init: fresh && !isStricter ? { ...init, cache: 'no-cache' } : init });
     const current = await readJson<T>(response);
     if (current === undefined) throw new Error(`GET ${itemUrl(id)} returned an empty body; expected the item.`);
     return { body: { ...current, ...data }, etag: response.headers.get('ETag') };
@@ -611,9 +621,8 @@ export function createHttpProvider<T extends Record<string, any>>(
         throw failed.error;
       }
       try {
-        await httpRequest(doFetch, {
+        await itemRequest(id, {
           method: 'PUT',
-          url: itemUrl(id),
           init,
           body: JSON.stringify(body),
           headers: tag ? { ...jsonHeaders, 'If-Match': tag } : jsonHeaders,
@@ -636,9 +645,8 @@ export function createHttpProvider<T extends Record<string, any>>(
 
   async function updateOne(id: string, data: Partial<T>): Promise<T> {
     if (updateMethod === 'PUT') return putMerged(id, data);
-    const response = await httpRequest(doFetch, {
+    const response = await itemRequest(id, {
       method: updateMethod,
-      url: itemUrl(id),
       init,
       body: JSON.stringify(data),
       headers: jsonHeaders,
@@ -648,7 +656,7 @@ export function createHttpProvider<T extends Record<string, any>>(
   }
 
   async function deleteOne(id: string): Promise<void> {
-    await httpRequest(doFetch, { method: 'DELETE', url: itemUrl(id), init });
+    await itemRequest(id, { method: 'DELETE', init });
   }
 
   /** The ETag a response carries; a versioned read without one is an error, not a guess. */
@@ -670,7 +678,7 @@ export function createHttpProvider<T extends Record<string, any>>(
 
   const versionedMethods: HttpVersionedMethods<T> = {
     async getVersioned(id) {
-      const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init });
+      const response = await itemRequest(id, { method: 'GET', init });
       const version = etagOf(response, `GET ${itemUrl(id)}`);
       const item = await readJson<T>(response);
       if (item === undefined) throw new Error(`GET ${itemUrl(id)} returned an empty body; expected the item.`);
@@ -686,9 +694,8 @@ export function createHttpProvider<T extends Record<string, any>>(
         payload = read.body;
       }
       try {
-        response = await httpRequest(doFetch, {
+        response = await itemRequest(id, {
           method: updateMethod,
-          url: itemUrl(id),
           init,
           body: JSON.stringify(payload),
           headers: { ...jsonHeaders, 'If-Match': String(expected) },
@@ -705,7 +712,7 @@ export function createHttpProvider<T extends Record<string, any>>(
     },
     async deleteIfVersion(id, expected) {
       try {
-        await httpRequest(doFetch, { method: 'DELETE', url: itemUrl(id), init, headers: { 'If-Match': String(expected) } });
+        await itemRequest(id, { method: 'DELETE', init, headers: { 'If-Match': String(expected) } });
       } catch (err) {
         conflictOr(err, id, expected);
       }

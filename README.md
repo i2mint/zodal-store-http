@@ -72,9 +72,9 @@ That is the whole pitch: `@zodal/store-http` is the *today* half of a migration 
 | `getOne(id)` | `GET {baseUrl}/{id}` |
 | `create(data)` | `POST {baseUrl}` (an existing id must be refused by the server, e.g. `409`; surfaces as `HttpError`) |
 | `update(id, data)` | `PATCH {baseUrl}/{id}` |
-| `updateMany(ids, data)` | N × `PATCH`, in parallel; ids answered `404` are skipped, any other error rejects |
+| `updateMany(ids, data)` | N × `PATCH`, in parallel; ids answered `404` or `410` are skipped, any other error rejects |
 | `delete(id)` | `DELETE {baseUrl}/{id}` |
-| `deleteMany(ids)` | N × `DELETE`, in parallel; ids answered `404` are skipped, any other error rejects |
+| `deleteMany(ids)` | N × `DELETE`, in parallel; ids answered `404` or `410` are skipped, any other error rejects |
 
 ```typescript
 const provider = createHttpProvider<Project>({
@@ -306,8 +306,10 @@ Any non-2xx throws an `HttpError` carrying `status`, `statusText`, `method`, `ur
 (truncated) response `body` — so the message alone tells you which call failed and why:
 
 ```
-HTTP 404 Not Found on GET /api/kodokan/clips/missing.mp4 — {"error":"not found"}
+HTTP 500 Internal Server Error on GET /api/kodokan/clips — {"error":"disk full"}
 ```
+
+A 404 or 410 on an item's own URL (`getOne`, `getVersioned`, `update`, `delete`) means that no item has this id: it is an `HttpNotFoundError`, an `HttpError` named `NotFound`, so `isNotFound` of `@zodal/store` 0.3 matches it. A server cannot say more than that: with a wrong `baseUrl` it answers 404 for every item too, and `getList` then rejects with a plain `HttpError`.
 
 ## Capabilities
 
