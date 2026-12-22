@@ -48,6 +48,10 @@ export interface MockBackendOptions {
   shape?: 'array' | 'envelope' | 'custom';
   /** Emit an X-Total-Count header on list responses. */
   totalHeader?: number;
+  /** Answer at most this many items per page, whatever `pageSize` asks (with `honor.pagination`). */
+  maxPageSize?: number;
+  /** Leave `total` out of the 'envelope' shape. */
+  noTotal?: boolean;
   /** Honor server-side query params — off by default, so the dumb path is the default. */
   honor?: { filter?: boolean; pagination?: boolean; sort?: boolean; search?: boolean };
   /** Answer writes with 204 No Content instead of the resource. */
@@ -75,7 +79,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
 
   /** `total` is the pre-pagination count (every item, unless a filter/search was honored). */
   function listBody(items: Item[], total: number): unknown {
-    if (shape === 'envelope') return { data: items, total };
+    if (shape === 'envelope') return options.noTotal ? { data: items } : { data: items, total };
     if (shape === 'custom') return { items, count: total };
     return items;
   }
@@ -94,7 +98,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
         : undefined,
       search: params.get('q') ?? undefined,
       pagination: page
-        ? { page: Number(page), pageSize: Number(params.get('pageSize') ?? store.size) }
+        ? { page: Number(page), pageSize: Math.min(Number(params.get('pageSize') ?? store.size), options.maxPageSize ?? Infinity) }
         : undefined,
     };
   }

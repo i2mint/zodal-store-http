@@ -111,9 +111,7 @@ createHttpProvider({
 });
 ```
 
-> **Caveat.** If you set `serverPagination: true`, delegate whatever else your app uses
-> too. The provider cannot correctly filter or sort client-side over a page the server has
-> already sliced — it only sees that page.
+> **Cost.** With `serverPagination: true`, a query whose filter, search or sort the server does not take reads every row (`scanPageSize` per request) and is filtered, sorted and paged client-side: a page of the server's, filtered here, would hold only its own matches. The answer is right, but each such query costs the whole collection, so delegate what your app uses.
 
 ### The default query convention
 
@@ -147,9 +145,10 @@ createHttpProvider({
 
 `parseList` accepts either of the two shapes a REST list endpoint usually returns:
 
-- a **bare array**, `[{...}, {...}]` — `total` from the `X-Total-Count` header if present,
-  else the array length;
-- an **envelope**, `{ data: [...], total: 123 }` — `total` falls back to `data.length`.
+- a **bare array**, `[{...}, {...}]` — `total` from the `X-Total-Count` header if present;
+- an **envelope**, `{ data: [...], total: 123 }`.
+
+**No total from a server that paginates.** `getList` then reports what the page shows: the exact count on the last page, and one more than the rows up to here when more may follow, so a pager offers the next page and a caller that reads until `total` goes on. After a page shorter than asked (the last one, or a server that caps its page size) one extra request, for the row after it, tells which. Send `X-Total-Count` for a real count. A `parseList` of yours leaves `total` out when it does not know; it should not report the page's length.
 
 Anything else is one option away:
 
@@ -173,7 +172,8 @@ createHttpProvider({
 | `init` | `RequestInit` | — | Applied to every request (headers, `credentials`, `signal`) |
 | `searchFields` | `string[]` | all string fields | Fields used by the client-side search fallback |
 | `toQuery` | `(params) => URLSearchParams` | see above | Query encoding for delegated params |
-| `parseList` | `(response) => {data,total}` | see above | List-response normalization |
+| `parseList` | `(response) => {data,total?}` | see above | List-response normalization |
+| `scanPageSize` | `number` | `100` | With `serverPagination`: rows per request when a query needs every row |
 | `capabilities` | `Partial<ProviderCapabilities>` | all-client-side | What the server really does |
 | `updateMethod` | `'PATCH' \| 'PUT'` | `'PATCH'` | The method writes use |
 | `conflictRetries` | `number` | `3` | With `PUT`: re-read and re-merge this many times after a 412 |
