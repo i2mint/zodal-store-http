@@ -37,6 +37,11 @@ describe('a missing item', () => {
     expect(await caught(p.deleteIfVersion('x', '"1"'))).toMatchObject({ name: 'WriteConflict' });
   });
 
+  it('an item deleted between the read and the write of a PUT update', async () => {
+    const p = answering((_url, init) => (init?.method === 'PUT' ? new Response('no', { status: 404 }) : Response.json({ id: 'x' })), { updateMethod: 'PUT' });
+    expect(await caught(p.update('x', { name: 'a' }))).toMatchObject({ name: 'NotFound', id: 'x', method: 'PUT' });
+  });
+
   it('bulk calls skip it', async () => {
     const p = answering((url, init) => (url.endsWith('/gone') ? new Response(null, { status: 410 }) : init?.method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json({ id: 'a' })));
     expect(await p.updateMany(['gone', 'a'], {})).toEqual([{ id: 'a' }]);

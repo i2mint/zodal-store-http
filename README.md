@@ -309,7 +309,7 @@ Any non-2xx throws an `HttpError` carrying `status`, `statusText`, `method`, `ur
 HTTP 500 Internal Server Error on GET /api/kodokan/clips — {"error":"disk full"}
 ```
 
-A 404 or 410 on an item's own URL (`getOne`, `getVersioned`, `update`, `delete`) means that no item has this id: it is an `HttpNotFoundError`, an `HttpError` named `NotFound`, so `isNotFound` of `@zodal/store` 0.3 matches it. A server cannot say more than that: with a wrong `baseUrl` it answers 404 for every item too, and `getList` then rejects with a plain `HttpError`.
+A 404 or 410 on an item's own URL (`getOne`, `getVersioned`, `update`, `delete`) means that no item has this id: it is an `HttpNotFoundError`, an `HttpError` named `NotFound`, so `isNotFound` of `@zodal/store` 0.3 matches it. A server cannot say more than that: with a wrong `baseUrl` it answers 404 for every item too, and `getList` then rejects with a plain `HttpError`; and a server with no `PATCH` (or `PUT`, `DELETE`) route may answer 404 to every write, which then reads as a missing item although `getOne` finds it.
 
 ## Capabilities
 

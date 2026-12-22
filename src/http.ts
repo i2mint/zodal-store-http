@@ -27,7 +27,7 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
  * answer with a full HTML error page.
  */
 export class HttpError extends Error {
-  override readonly name: string = 'HttpError';
+  override readonly name: 'HttpError' | 'NotFound' = 'HttpError';
   readonly status: number;
   readonly statusText: string;
   readonly method: string;
