@@ -27,7 +27,7 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
  * answer with a full HTML error page.
  */
 export class HttpError extends Error {
-  readonly name = 'HttpError';
+  override readonly name: 'HttpError' | 'NotFound' = 'HttpError';
   readonly status: number;
   readonly statusText: string;
   readonly method: string;
@@ -50,6 +50,22 @@ export class HttpError extends Error {
     this.method = args.method;
     this.url = args.url;
     this.body = args.body;
+  }
+}
+
+/**
+ * No item has this id: the server answered 404 or 410 on the item's own URL. Named `NotFound`, so
+ * `isNotFound` of `@zodal/store` 0.3 matches it (the class there is not in the 0.2 versions this
+ * package accepts); still an `HttpError`, with the server's answer in it.
+ */
+export class HttpNotFoundError extends HttpError {
+  override readonly name = 'NotFound';
+  constructor(
+    readonly id: string,
+    answer: HttpError,
+  ) {
+    super(answer);
+    this.message = `Item not found: ${id} (${answer.message})`;
   }
 }
 
