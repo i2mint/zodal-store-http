@@ -86,9 +86,9 @@ export interface HttpProviderOptions<T> {
   /**
    * With `updateMethod: 'PUT'`: how many times `update` / `updateMany` re-read and re-merge after the
    * server answers 412 to its `If-Match` write (another client got in between). Default: 3.
-   * Out of retries, the error is a `WriteConflictError`. A server that answers 412 to every PUT is
-   * recognised by the re-read (the same ETag again, which a cache or an undone change can also cause): the error is
-   * then the server's own 412 (`HttpError`). With `0` nothing is re-read, so every 412 to an
+   * Out of retries, the error is a `WriteConflictError`. If the re-read shows the
+   * same ETag again (a server that refuses every `If-Match`, a cache, an undone change, a weak
+   * ETag), the error is the server's own 412 (`HttpError`). With `0` nothing is re-read, so every 412 to an
    * `If-Match` is a `WriteConflictError`.
    * `updateIfVersion` never retries: its caller named the version, so a 412 is a conflict for them.
    */
@@ -365,7 +365,7 @@ export function createHttpProvider<T extends Record<string, any>>(
       const tag = putTag(etag);
       if (failed && tag === undefined) return conflictOr(failed.error, id, failed.tag);
       if (failed && failed.tag === tag) {
-        failed.error.message += ` (a fresh read still shows the ETag ${tag}: a cache answered it, another change was undone meanwhile, the ETag is weak, or this server refuses every If-Match on PUT; if every write fails like this, see the option ifMatch: 'never')`;
+        failed.error.message += ` (a fresh read still shows the ETag ${tag}: a cache answered it, another change was undone meanwhile, the ETag is weak, or this server refuses every If-Match on PUT; only if the server itself does, pass ifMatch: 'never': the last write then wins)`;
         throw failed.error;
       }
       try {
