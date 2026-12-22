@@ -63,7 +63,11 @@ export interface HttpBlobProviderOptions {
   contentFields: string[];
   /** Field used as unique identifier. Default: `'id'`. */
   idField?: string;
-  /** `fetch` implementation. Default: `globalThis.fetch`. Inject to mock or wrap. */
+  /**
+   * `fetch` implementation. Default: `globalThis.fetch`. Inject to mock or wrap. A wrapper must return
+   * the response whatever its status, as `fetch` does: this provider reads a 404 as "nothing stored",
+   * and an error thrown in its place as a failure.
+   */
   fetch?: FetchLike;
   /** Base `RequestInit` for every request — headers, `credentials: 'include'`, `signal`. */
   init?: RequestInit;
@@ -152,6 +156,9 @@ export interface ContentWriteOptions {
 /** Did the server say that nothing is stored there? Only a 404 or a 410 says so. */
 const isMissingBlob = (err: unknown): boolean => err instanceof HttpError && (err.status === 404 || err.status === 410);
 
+const isContentRef = (value: unknown): value is ContentRef =>
+  typeof value === 'object' && value !== null && (value as { _tag?: unknown })._tag === 'ContentRef';
+
 function sizeOf(content: unknown): number | undefined {
   if (content instanceof Uint8Array) return content.byteLength;
   if (content instanceof ArrayBuffer) return content.byteLength;
@@ -215,6 +222,8 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
   }
 
   async function putBlob(id: string, field: string, content: unknown, opts: ContentWriteOptions = {}): Promise<ContentRef> {
+    // Stored as it is, a reference would replace the content it stands for.
+    if (isContentRef(content)) throw new Error(`createHttpBlobProvider: '${field}' of ${id} is a reference to content, not content`);
     const { body, contentType } = toRequestBody(content);
     const mimeType = opts.mimeType ?? contentTypeFor?.(id, field, content) ?? contentType;
     const size = sizeOf(content);
@@ -282,11 +291,11 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
   }
 
   async function getBlob(id: string, field: string): Promise<Uint8Array> {
-    const response = await httpRequest(doFetch, {
-      method: 'GET',
-      url: await readUrl(id, field),
-      init,
-    });
+    return readBytes(await readUrl(id, field));
+  }
+
+  async function readBytes(url: string): Promise<Uint8Array> {
+    const response = await httpRequest(doFetch, { method: 'GET', url, init });
     return new Uint8Array(await response.arrayBuffer());
   }
 
@@ -314,8 +323,9 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
   async function readItem(id: string): Promise<Record<string, unknown>> {
     const result: Record<string, unknown> = { [idField]: id };
     for (const field of contentFields) {
+      const url = await readUrl(id, field); // a 404 of `urlFor` itself is a failure: not in the `try`
       try {
-        result[field] = await getBlob(id, field);
+        result[field] = await readBytes(url);
       } catch (err) {
         if (!isMissingBlob(err)) throw err;
       }
@@ -338,9 +348,10 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
 
   async function writeContentFields(id: string, data: Record<string, unknown>): Promise<void> {
     for (const [field, value] of Object.entries(data)) {
-      if (contentSet.has(field) && value !== undefined) {
-        await putBlob(id, field, value);
-      }
+      if (!contentSet.has(field) || value === undefined) continue;
+      // An item read and written back holds references to its own content: unchanged.
+      if (isContentRef(value) && value.itemId === id && value.field === field) continue;
+      await putBlob(id, field, value);
     }
   }
 
@@ -382,7 +393,9 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await Promise.all(ids.map((id) => this.delete(id)));
+      // Wait for all, also when one fails: one still under way could remove what the caller stores next.
+      const results = await Promise.allSettled(ids.map((id) => this.delete(id)));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     },
 
     getCapabilities(): ProviderCapabilities {

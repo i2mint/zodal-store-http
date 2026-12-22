@@ -313,7 +313,12 @@ A 404 or 410 on an item's own URL (`getOne`, `getVersioned`, `update`, `delete`)
 
 ### Content that cannot be read or deleted
 
-For `createHttpBlobProvider`, only a 404 or a 410 means that nothing is stored for a field: `getOne` then leaves the field out, and `delete` has nothing to do. Any other failure (a 5xx, a 403, a lost connection) rejects, so nothing that writes only what is absent can replace content it could not read. `getOne` reads every content field: one that cannot be read rejects the call, for the other fields too. `delete` tries every field before it rejects, so the call can be repeated; a backend that answers 405 to `DELETE` makes it reject. `getList` answers only whether an id is held (`{ field: idField, operator: 'eq' }`); any other filter is an error.
+For `createHttpBlobProvider`, only a 404 or a 410 means that nothing is stored for a field: `getOne` then leaves the field out, and `delete` has nothing to do. Any other failure (a 5xx, a 403, a lost connection) rejects, so nothing that writes only what is absent can replace content it could not read. `getOne` reads every content field: one that cannot be read rejects the call, for the other fields too. `delete` tries every field before it rejects, so the call can be repeated, and `deleteMany` every item. `getList` answers only whether an id is held (`{ field: idField, operator: 'eq' }`); any other filter is an error. A reference to content (a `ContentRef`, as a bifurcated provider's items hold) is never stored as content: `update` leaves the field as it is when the reference is its own, and rejects any other.
+
+What the backend answers decides, so check these:
+
+- **A backend with no `DELETE` route.** A 405 makes `delete` reject. Where content is not deleted over HTTP on purpose, pass a `fetch` that answers 204 to `DELETE`. Many servers answer 404 for a route they do not have, which reads as "nothing to delete": the content stays, and a later item with the same id gets it.
+- **A `fetch` wrapper** must return the response whatever its status. One that throws on a 404 makes missing content read as a failure.
 
 With `urlFor` giving presigned S3 URLs, grant the signer `s3:ListBucket`: without it S3 answers 403, not 404, for an object that is not there.
 

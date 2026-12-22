@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { createBifurcatedProvider, createInMemoryProvider } from '@zodal/store';
 import { createHttpBlobProvider } from '../src/blob-provider.js';
-import type { FetchLike } from '../src/http.js';
+import { HttpError, type FetchLike } from '../src/http.js';
 import { createMockBlobBackend } from './mock-backend.js';
 
 type Doc = { id: string; name?: string; body?: unknown; thumb?: unknown };
@@ -57,6 +57,49 @@ describe('content that cannot be read or deleted is not missing', () => {
     await blobs(gone.fetch).create({ id: '1', thumb: 'small' });
     await blobs(gone.fetch).delete('1');
     expect(gone.backend.blobs.size).toBe(0);
+  });
+
+  it('a 404 of `urlFor` is a failure, not missing content', async () => {
+    const backend = createMockBlobBackend();
+    const missing = new HttpError({ status: 404, statusText: 'Not Found', method: 'GET', url: '/presign', body: '' });
+    const provider = createHttpBlobProvider<Doc>({ baseUrl: '/blobs', contentFields: ['body'], fetch: backend.fetch, urlFor: () => Promise.reject(missing) });
+    await expect(provider.getOne('1')).rejects.toBe(missing);
+  });
+
+  it('a reference to content is not stored as content: a failed read cannot replace what it could not read', async () => {
+    const { fetch, state } = failingOn('GET', '/thumb', 503);
+    const provider = blobs(fetch);
+    await provider.create({ id: '1', body: 'precious', thumb: 'small' });
+    // Up to 0.2, a bifurcated provider that cannot read the content gives references in its place.
+    const both = createBifurcatedProvider<any>({
+      metadataProvider: createInMemoryProvider<any>([{ id: '1', name: 'a' }], { idField: 'id' }),
+      contentProvider: provider as never,
+      contentFields: ['body', 'thumb'],
+      detailStrategy: 'eager',
+    });
+    const item = await both.getOne('1').catch(() => ({ body: { _tag: 'ContentRef', field: 'body', itemId: '1' } }));
+    await both.update('1', { ...item, name: 'b' }).catch(() => {});
+    const ref = { _tag: 'ContentRef', field: 'body', itemId: '1' };
+    await provider.update('1', { body: ref });
+    await expect(provider.update('2', { body: ref })).rejects.toThrow(/not content/);
+    await expect(provider.setContent('1', 'body', ref)).rejects.toThrow(/not content/);
+    state.isOn = false;
+    expect(text((await provider.getOne('1')).body)).toBe('precious');
+    expect(text((await provider.getOne('1')).thumb)).toBe('small');
+  });
+
+  it('deleteMany waits for every item before it rejects', async () => {
+    const backend = createMockBlobBackend();
+    const fetch: FetchLike = async (url, init) => {
+      if (init?.method !== 'DELETE') return backend.fetch(url, init);
+      if (url.includes('/1')) return new Response('nope', { status: 503 });
+      await new Promise((done) => setTimeout(done, 5));
+      return backend.fetch(url, init);
+    };
+    const provider = blobs(fetch);
+    await provider.create({ id: '2', body: 'old' });
+    await expect(provider.deleteMany(['1', '2'])).rejects.toMatchObject({ status: 503 });
+    expect(backend.blobs.size).toBe(0);
   });
 
   it('getList says whether an id is held, and lists nothing', async () => {
