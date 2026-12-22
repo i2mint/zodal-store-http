@@ -90,12 +90,16 @@ export interface HttpProviderOptions<T> {
    * `conflictRetries` times before it surfaces as a `WriteConflictError`; see `ifMatch` to turn
    * this off). That is one extra GET per write, and the result is read back with one more GET (the
    * reply of a PUT is not trusted to be the item, and the server may have set fields itself; if
-   * that GET fails for any reason after the write went through, the merged item sent is returned).
+   * that GET fails after the write went through, the merged item sent is returned; an abort rejects).
    */
   updateMethod?: 'PATCH' | 'PUT';
   /**
    * With `updateMethod: 'PUT'`: how many times `update` / `updateMany` re-read and re-merge after the
    * server answers 412 to its `If-Match` write (another client got in between). Default: 3.
+   * Out of retries, the error is a `WriteConflictError`. If the re-read shows the
+   * same ETag again (a server that refuses every `If-Match`, a cache, an undone change, a weak
+   * ETag), the error is the server's own 412 (`HttpError`). With `0` nothing is re-read, so every 412 to an
+   * `If-Match` is a `WriteConflictError`.
    * `updateIfVersion` never retries: its caller named the version, so a 412 is a conflict for them.
    */
   conflictRetries?: number;
@@ -108,7 +112,8 @@ export interface HttpProviderOptions<T> {
    */
   ifMatch?: 'auto' | 'never';
   /**
-   * With `versioned`: the version a failed conditional write says is current, from the 412 answer
+   * The version a failed conditional write says is current, from the 412 answer: for the `versioned`
+   * methods, and for a `PUT` `update` that runs out of `conflictRetries`
    * (its body, e.g. enlace's `{ value, etag }`). Default: the body's `etag` string, else `undefined`.
    * It becomes `WriteConflictError.actual`.
    */
@@ -483,7 +488,9 @@ export function createHttpProvider<T extends Record<string, any>>(
   /** `PUT` stores: the whole item to send for a partial `data`, and the ETag it was read at. */
   async function mergedForPut(id: string, data: Partial<T>, fresh = false): Promise<{ body: T; etag: string | null }> {
     // After a 412 the read must not come from a cache that still holds the tag that just failed.
-    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init: fresh ? { ...init, cache: 'no-cache' } : init });
+    // The caller's own stricter mode stays.
+    const isStricter = init?.cache === 'no-store' || init?.cache === 'reload';
+    const response = await httpRequest(doFetch, { method: 'GET', url: itemUrl(id), init: fresh && !isStricter ? { ...init, cache: 'no-cache' } : init });
     const current = await readJson<T>(response);
     if (current === undefined) throw new Error(`GET ${itemUrl(id)} returned an empty body; expected the item.`);
     return { body: { ...current, ...data }, etag: response.headers.get('ETag') };
@@ -497,15 +504,21 @@ export function createHttpProvider<T extends Record<string, any>>(
 
   /**
    * `PUT` stores: read, merge, write with `If-Match`; on 412 with a tag sent, start over from a
-   * fresh read, as long as that read shows the item moved on (the same tag again means no other
-   * writer: a cache or a server that does not honour If-Match, so the 412 itself is thrown).
+   * fresh read, as long as that read shows the item moved on (with the same tag again, nothing says
+   * a retry would go through: the 412 itself is thrown, listing what can cause it). A fresh read with
+   * no usable tag ends in a conflict: writing without `If-Match` now would overwrite the writer the
+   * 412 told us about.
    */
   async function putMerged(id: string, data: Partial<T>): Promise<T> {
     let failed: { tag: string; error: HttpError } | undefined;
     for (let attempt = 0; ; attempt++) {
       const { body, etag } = await mergedForPut(id, data, attempt > 0);
       const tag = putTag(etag);
-      if (tag !== undefined && failed?.tag === tag) throw failed.error;
+      if (failed && tag === undefined) return conflictOr(failed.error, id, failed.tag);
+      if (failed && failed.tag === tag) {
+        failed.error.message += ` (a fresh read still shows the ETag ${tag}: a cache answered it, another change was undone meanwhile, the ETag is weak, or this server refuses every If-Match on PUT; only if the server itself does, pass ifMatch: 'never': the last write then wins)`;
+        throw failed.error;
+      }
       try {
         await httpRequest(doFetch, {
           method: 'PUT',
@@ -521,8 +534,12 @@ export function createHttpProvider<T extends Record<string, any>>(
         continue;
       }
       // The reply of a PUT is not trusted to be the item (it may be 204, or the body we sent).
-      // The write is done, though: if the read-back fails, report what we sent rather than an error.
-      return getOneItem(id).catch(() => body);
+      // The write is done, though: if the read-back fails, report what we sent rather than an error,
+      // unless the caller aborted: they asked for no answer.
+      return getOneItem(id).catch((err) => {
+        if (init?.signal?.aborted) throw init.signal.reason ?? err;
+        return body;
+      });
     }
   }
 

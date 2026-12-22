@@ -137,7 +137,7 @@ describe('http provider descriptors', () => {
   });
 
   it('list functions and the abort signal as live, and leave them out of shareable data', () => {
-    expect(paths(liveOptionPaths(descriptor))).toEqual(['fetch', 'init.signal', 'parseList', 'toQuery']);
+    expect(paths(liveOptionPaths(descriptor))).toEqual(['conflictVersion', 'fetch', 'init.signal', 'parseList', 'toQuery']);
     expect(paths(liveOptionPaths(blobDescriptor))).toEqual(['contentTypeFor', 'fetch', 'init.signal', 'uploadFetch', 'uploadUrlFor', 'urlFor', 'validateContent']);
     const { data, live, secretPaths } = splitOptions(descriptor, {
       baseUrl: '/api/items',
