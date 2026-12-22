@@ -2,13 +2,14 @@
  * The DataProvider contract from `@zodal/store/testing`, run against the provider
  * wired to the mock REST backend. Each case gets a fresh backend.
  *
- * Three modes, because this provider splits each `getList` between server and client
+ * Four modes, because this provider splits each `getList` between server and client
  * according to its declared `capabilities`:
  * - client-side: a dumb backend, every query step done by the provider;
  * - server-delegating: every step declared server-side and honored by the backend
  *   (`total` comes from the server's envelope);
  * - mixed: a field-scoped `serverFilter` (other fields fall back client-side) and a
- *   server sort, with search and pagination client-side.
+ *   server sort, with search and pagination client-side;
+ * - paging only: the server pages (two rows at most) and sends no total, the rest is client-side.
  */
 
 import { describe, it } from 'vitest';
@@ -17,7 +18,7 @@ import type { ProviderCapabilities } from '@zodal/store';
 import { createHttpProvider } from '../src/provider.js';
 import { createMockBackend, type Item, type MockBackendOptions } from './mock-backend.js';
 
-const modes: [string, Pick<MockBackendOptions, 'shape' | 'honor'>, Partial<ProviderCapabilities>][] = [
+const modes: [string, Pick<MockBackendOptions, 'shape' | 'honor' | 'maxPageSize'>, Partial<ProviderCapabilities>][] = [
   ['client-side', {}, {}],
   [
     'server-delegating',
@@ -29,6 +30,7 @@ const modes: [string, Pick<MockBackendOptions, 'shape' | 'honor'>, Partial<Provi
     { honor: { filter: true, sort: true } },
     { serverFilter: ['status', 'priority'], serverSort: true },
   ],
+  ['paging only (capped pages, no total)', { honor: { pagination: true }, maxPageSize: 2 }, { serverPagination: true }],
 ];
 
 for (const [label, backendOptions, capabilities] of modes) {

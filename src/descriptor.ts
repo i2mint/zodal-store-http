@@ -35,9 +35,10 @@
 import { z } from 'zod';
 import { defineProviderDescriptor } from '@zodal/store/descriptor';
 import type { FilterOperator } from '@zodal/core';
-import type { GetListParams, GetListResult, ProviderCapabilities } from '@zodal/store';
+import type { GetListParams, ProviderCapabilities } from '@zodal/store';
 import type { HttpBlobProviderOptions } from './blob-provider.js';
 import type { FetchLike } from './http.js';
+import type { ParsedList } from './provider.js';
 import { CLIENT_SIDE_DEFAULTS } from './capabilities.js';
 
 const MODULE = '@zodal/store-http';
@@ -134,7 +135,8 @@ export const descriptor = defineProviderDescriptor({
     init,
     searchFields: z.array(z.string()).optional().meta({ description: 'Fields searched by the client-side search fallback. Default: every string field.' }),
     toQuery: fn<(params: GetListParams) => URLSearchParams>('Encode delegated list params as a query string; supply in code.'),
-    parseList: fn<(response: Response) => GetListResult<any> | Promise<GetListResult<any>>>('Normalize a list response to { data, total }; supply in code.'),
+    parseList: fn<(response: Response) => ParsedList<any> | Promise<ParsedList<any>>>('Normalize a list response to { data, total } (no total when the server sends none); supply in code.'),
+    scanPageSize: z.number().int().min(1).optional().meta({ description: 'With serverPagination: rows per request when a query needs every row (a filter, search or sort the server does not take). Default: 100.' }),
     versioned: z.boolean().optional().meta({ description: 'The backend sends ETags and honours If-Match (412 on mismatch): adds getVersioned / updateIfVersion / deleteIfVersion. Default: false.' }),
     updateMethod: z.enum(['PATCH', 'PUT']).optional().meta({ description: "The method writes use. 'PUT' reads the item, merges and sends the whole (for a store that replaces). Default: 'PATCH'." }),
     conflictRetries: z.number().int().min(0).optional().meta({ description: 'With PUT: re-read and re-merge this many times after a 412 (another writer got in first). Default: 3.' }),

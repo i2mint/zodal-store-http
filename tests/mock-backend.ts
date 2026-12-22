@@ -48,6 +48,8 @@ export interface MockBackendOptions {
   shape?: 'array' | 'envelope' | 'custom';
   /** Emit an X-Total-Count header on list responses. */
   totalHeader?: number;
+  /** Answer at most this many items per page, whatever `pageSize` asks (with `honor.pagination`). */
+  maxPageSize?: number;
   /** Honor server-side query params — off by default, so the dumb path is the default. */
   honor?: { filter?: boolean; pagination?: boolean; sort?: boolean; search?: boolean };
   /** Answer writes with 204 No Content instead of the resource. */
@@ -94,7 +96,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
         : undefined,
       search: params.get('q') ?? undefined,
       pagination: page
-        ? { page: Number(page), pageSize: Number(params.get('pageSize') ?? store.size) }
+        ? { page: Number(page), pageSize: Math.min(Number(params.get('pageSize') ?? store.size), options.maxPageSize ?? Infinity) }
         : undefined,
     };
   }
