@@ -209,7 +209,7 @@ describe('PUT update without `versioned`: no lost update between two writers', (
     expect(puts).toBe(1);
   });
 
-  it('the same ETag after a 412 means no other writer: stops at once', async () => {
+  it('the same ETag after a 412: stops at once, with the 412 itself', async () => {
     let puts = 0;
     const fetch = async (_u: string, init?: RequestInit) => {
       if (init?.method === 'PUT') { puts++; return new Response('no', { status: 412 }); }
@@ -303,6 +303,22 @@ describe('PUT update without `versioned`: no lost update between two writers', (
     const cutOff = (stop: AbortController) => new Response(new ReadableStream({ pull(c) { stop.abort(reason); c.error(reason); } }), { status: 200 });
     await expect(run(cutOff)).rejects.toBe(reason);
     await expect(run(() => { throw new DOMException('timed out', 'AbortError'); })).resolves.toMatchObject({ a: 2, b: 1 });
+  });
+
+  it('a signal without `throwIfAborted` or `reason` (an older browser, a polyfill) works the same', async () => {
+    const run = (aborted: boolean) => {
+      const signal = { aborted: false } as unknown as AbortSignal;
+      let puts = 0;
+      const fetch = async (_u: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') { puts++; return new Response(null, { status: 204 }); }
+        if (!puts) return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+        (signal as { aborted: boolean }).aborted = aborted;
+        throw new DOMException('stopped', 'AbortError');
+      };
+      return createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT', init: { signal } }).update('k', { a: 2 });
+    };
+    await expect(run(false)).resolves.toMatchObject({ a: 2, b: 1 });
+    await expect(run(true)).rejects.toMatchObject({ name: 'AbortError', message: 'stopped' });
   });
 
   it('when the read-back fails for any reason after the write went through, the merged item sent is returned', async () => {
