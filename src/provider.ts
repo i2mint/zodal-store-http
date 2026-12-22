@@ -400,11 +400,12 @@ export function createHttpProvider<T extends Record<string, any>>(
   };
 
   /** Must a failed extra request fail the whole call, though the page asked for is there? */
-  const mustSurface = (err: unknown): boolean => !!init?.signal?.aborted || _hasStatus(err, 401, 403);
+  const mustSurface = (err: unknown): boolean =>
+    !!init?.signal?.aborted || (err as { name?: unknown } | null)?.name === 'AbortError' || _hasStatus(err, 401, 403);
 
   /** A refused page is taken for the end of the list; say so, since it may be a limit of the server's instead. */
   const warnRefused = (page: number, err: unknown): void =>
-    console.warn(`[zodal] ${baseUrl}: page ${page} was refused after a full page, and is taken for the end of the list; rows may be missing. ${(err as Error).message}`);
+    console.warn(`[zodal] ${baseUrl}: page ${page} was refused, and is taken for being past the end of the list; if it is not, rows are missing. ${(err as Error).message}`);
 
   /** A page as the caller asked for it, with a total. */
   async function fetchCounted(delegated: GetListParams): Promise<GetListResult<T>> {
@@ -469,8 +470,8 @@ export function createHttpProvider<T extends Record<string, any>>(
     for (let end = page; end - last.page > 1; ) {
       const middle = Math.floor((last.page + end) / 2);
       const found = await fetchPage(delegated, middle, pageSize).catch((err): ParsedList<T> => {
-        if (mustSurface(err)) throw err;
-        return { data: [] };
+        if (_isRefused(err)) return { data: [] };
+        throw err; // unknown is not empty
       });
       if (found.data.length) last = { page: middle, length: found.data.length };
       else end = middle;
@@ -486,11 +487,12 @@ export function createHttpProvider<T extends Record<string, any>>(
         return { answer: await fetchPage(delegated, 1, size), size };
       } catch (err) {
         if (!_isRefused(err)) throw err;
-        refusal ??= err;
+        refusal = err;
       }
     }
-    const answer = await fetchList(delegated).catch(() => {
-      throw refusal; // the first one says what the server has against the request
+    const answer = await fetchList(delegated).catch((err) => {
+      // Refused here too, or not a request this `toQuery` can write: the last size, the app's own, says why.
+      throw mustSurface(err) || (err instanceof HttpError && !_isRefused(err)) ? err : refusal;
     });
     return { answer, size: Math.max(answer.data.length, 1) };
   }
@@ -507,15 +509,18 @@ export function createHttpProvider<T extends Record<string, any>>(
     const rows: T[] = [];
     const seen = new Set<unknown>();
     let known: number | undefined;
+    /** A total that may be no more than the length of its (full) page. */
+    let maybe: number | undefined;
     /** Take an answer in; how many of its rows no earlier page had. */
     const take = (answer: ParsedList<T>, asked: number): number => {
       const fresh = answer.data.filter((row) => !seen.has(keyOf(row)));
-      rows.push(...fresh);
+      for (const row of fresh) rows.push(row);
       for (const row of answer.data) seen.add(keyOf(row));
       // The length of a full page may be no more than that; and a count the rows disprove is none.
-      const count = answer.data.length >= asked && answer.total === answer.data.length ? undefined : countIn(answer);
-      known = count ?? known;
-      if (known !== undefined && rows.length > known) known = undefined;
+      const isLength = answer.data.length >= asked && answer.total === answer.data.length;
+      if (isLength) maybe = countIn(answer);
+      known = (isLength ? undefined : countIn(answer)) ?? known;
+      if (known !== undefined && seen.size > known) known = undefined;
       return fresh.length;
     };
 
@@ -527,7 +532,7 @@ export function createHttpProvider<T extends Record<string, any>>(
     if (size > first.size) size = first.size; // it ignores the size: page numbers are all that counts
     let stale = 0;
     let wasFull = first.answer.data.length >= size;
-    for (let page = 2; first.answer.data.length && (known === undefined || rows.length < known); page++) {
+    for (let page = 2; first.answer.data.length && (known === undefined || seen.size < known); page++) {
       if (page > MAX_SCAN_REQUESTS) {
         throw new Error(`${baseUrl}: no end after ${MAX_SCAN_REQUESTS} pages. Does it page, and is '${idField}' (idField) on every row?`);
       }
@@ -535,6 +540,7 @@ export function createHttpProvider<T extends Record<string, any>>(
       try {
         answer = await fetchPage(delegated, page, size);
       } catch (err) {
+        if (page === 2 && maybe === seen.size && !mustSurface(err)) break; // it was the total
         // At a size it took, with no more rows counted: past the end.
         if (!_isRefused(err) || (!guessed && known !== undefined)) throw err;
         if (!guessed) {
@@ -555,7 +561,7 @@ export function createHttpProvider<T extends Record<string, any>>(
       stale = fresh ? 0 : stale + 1;
       if (!answer?.data.length || stale >= (known === undefined ? 1 : 2)) break;
     }
-    if (known !== undefined && rows.length < known) {
+    if (known !== undefined && seen.size < known) {
       console.warn(`[zodal] ${baseUrl}: read ${rows.length} rows of the ${known} the server counts; it repeats or hides some`);
     }
     return rows;

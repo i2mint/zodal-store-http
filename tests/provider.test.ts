@@ -480,11 +480,53 @@ describe('createHttpProvider — a paginating server (#16, #17)', () => {
     expect((await serve(twice, SERVERS['as asked']!).provider.getList({ sort: [{ id: 'priority', desc: true }] })).data).toHaveLength(2);
   });
 
-  it('a request the server refuses at every size surfaces its first refusal', async () => {
+  it('a scan counts distinct rows against the total, and takes a page of any length', async () => {
+    const joined = many(200).flatMap((r, i) => (i % 2 ? [r] : [r, r])); // 200 ids in 300 rows
+    const fetch = async (url: string) => {
+      const { rows } = SERVERS['as asked']!(joined, { page: Number(/page=(\d+)/.exec(url)![1]), pageSize: 100 });
+      return new Response(JSON.stringify(rows), { headers: { 'X-Total-Count': '200' } });
+    };
+    const { data } = await createHttpProvider<Item>({ baseUrl: '/s', fetch, capabilities: { serverPagination: true } }).getList({ sort: [{ id: 'priority', desc: true }] });
+    expect(new Set(data.map((r) => r.id)).size).toBe(200);
+    const huge = Array.from({ length: 200_000 }, (_, i) => ({ id: `i${i}` }) as never);
+    const parseList = (async () => ({ data: huge, total: 200_000 })) as never;
+    const big = createHttpProvider<Item>({ baseUrl: '/s', parseList, fetch: async () => new Response('[]'), capabilities: { serverPagination: true } });
+    expect((await big.getList({ search: 'i1', pagination: { page: 1, pageSize: 1 } })).data).toHaveLength(1);
+  });
+
+  it('a full first page that was all, as its total says, needs no page 2', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const status of [400, 500]) {
+        const fetch = async (url: string) => (url.includes('page=1&') ? new Response(JSON.stringify({ data: many(100), total: 100 })) : new Response('no', { status }));
+        const provider = createHttpProvider<Item>({ baseUrl: '/s', fetch, capabilities: { serverPagination: true } });
+        expect((await provider.getList({ sort: [{ id: 'priority', desc: true }] })).total).toBe(100);
+      }
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a failure while looking for the end is a failure, not an empty page', async () => {
+    const fetch = async (url: string) => {
+      const page = Number(/page=(\d+)/.exec(url)![1]);
+      return page === 6 ? new Response('slow', { status: 429 }) : new Response(JSON.stringify(SERVERS['as asked']!(many(80), { page, pageSize: 10 }).rows));
+    };
+    const provider = createHttpProvider<Item>({ baseUrl: '/s', fetch, capabilities: { serverPagination: true } });
+    await expect(provider.getList(at(12, 10))).rejects.toMatchObject({ status: 429 });
+  });
+
+  it('a request the server refuses at every size surfaces its refusal', async () => {
     const fetch = async () => new Response('{"error":"unknown field foo"}', { status: 400 });
     const toQuery = (p: { pagination?: { page: number } }) => new URLSearchParams({ page: String(p.pagination!.page) });
     const provider = createHttpProvider<Item>({ baseUrl: '/s', fetch, toQuery, capabilities: { serverPagination: true } });
     await expect(provider.getList({ sort: [{ id: 'priority', desc: true }] })).rejects.toThrow(/unknown field foo/);
+    // Any other failure of the last try is its own.
+    for (const status of [401, 403, 500]) {
+      const sized = createHttpProvider<Item>({ baseUrl: '/s', capabilities: { serverPagination: true }, fetch: async (url) => new Response('no', { status: url.includes('pageSize') ? 400 : status }) });
+      await expect(sized.getList({ sort: [{ id: 'priority', desc: true }] })).rejects.toMatchObject({ status });
+    }
   });
 
   it.each(['null', '{"data":null}'])('an empty page written as %j ends the list', async (body) => {
