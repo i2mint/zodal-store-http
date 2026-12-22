@@ -40,6 +40,7 @@
 import type { ContentRef } from '@zodal/core';
 import type {
   DataProvider,
+  GetListParams,
   GetListResult,
   ProviderCapabilities,
 } from '@zodal/store';
@@ -147,6 +148,9 @@ export interface ContentWriteOptions {
   /** Recorded on the returned reference. */
   hash?: string;
 }
+
+/** Did the server say that nothing is stored there? Only a 404 or a 410 says so. */
+const isMissingBlob = (err: unknown): boolean => err instanceof HttpError && (err.status === 404 || err.status === 410);
 
 function sizeOf(content: unknown): number | undefined {
   if (content instanceof Uint8Array) return content.byteLength;
@@ -266,7 +270,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     try {
       response = await httpRequest(doFetch, { method: 'HEAD', url, init });
     } catch (err) {
-      if (err instanceof HttpError && (err.status === 404 || err.status === 410)) return null;
+      if (isMissingBlob(err)) return null;
       throw err;
     }
     const ref: ContentRef = { _tag: 'ContentRef', field, itemId: id, url };
@@ -286,12 +290,50 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     return new Uint8Array(await response.arrayBuffer());
   }
 
-  async function deleteBlob(id: string, field: string): Promise<void> {
-    try {
-      await httpRequest(doFetch, { method: 'DELETE', url: writeUrl(id, field), init });
-    } catch {
-      // swallow — the blob may never have existed
+  /**
+   * Delete every content field of an item; one that was never stored is no failure. Any other failure
+   * does not keep the other fields: the first is thrown once all were tried. Content left behind
+   * without a word would go to a later item with this id.
+   */
+  async function deleteBlobs(id: string): Promise<void> {
+    const failures: unknown[] = [];
+    for (const field of contentFields) {
+      try {
+        await httpRequest(doFetch, { method: 'DELETE', url: writeUrl(id, field), init });
+      } catch (err) {
+        if (!isMissingBlob(err)) failures.push(err);
+      }
     }
+    if (failures.length > 0) throw failures[0];
+  }
+
+  /**
+   * Item `id`'s stored fields. Only "nothing stored there" leaves a field out. Any other failure is
+   * thrown: read as "no content", it would let a caller that writes only what is absent replace it.
+   */
+  async function readItem(id: string): Promise<Record<string, unknown>> {
+    const result: Record<string, unknown> = { [idField]: id };
+    for (const field of contentFields) {
+      try {
+        result[field] = await getBlob(id, field);
+      } catch (err) {
+        if (!isMissingBlob(err)) throw err;
+      }
+    }
+    return result;
+  }
+
+  /**
+   * The id a list call asks about, or `undefined` for a call without a filter. The bifurcated provider of
+   * `@zodal/store` 0.2 asks "do you hold this id?" when `getOne` fails, and takes a total of 0 for "no
+   * content", which `ifAbsent` then replaces. So a filter that cannot be answered here (another `idField`
+   * than this provider's, for one) is an error, never a 0.
+   */
+  function askedId(params?: GetListParams): string | undefined {
+    const filter = params?.filter as { field?: unknown; operator?: unknown; value?: unknown } | undefined;
+    if (filter == null) return undefined;
+    if (filter.field === idField && filter.operator === 'eq' && filter.value != null) return String(filter.value);
+    throw new Error(`createHttpBlobProvider.getList answers no filter but { field: '${idField}', operator: 'eq' }: it holds content only`);
   }
 
   async function writeContentFields(id: string, data: Record<string, unknown>): Promise<void> {
@@ -303,21 +345,16 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
   }
 
   return {
-    async getList(): Promise<GetListResult<T>> {
-      // Content-only provider — the metadata provider does the listing.
-      return { data: [], total: 0 };
+    async getList(params?: GetListParams): Promise<GetListResult<T>> {
+      // Content-only provider: the metadata provider does the listing. This one says only whether it holds an id.
+      const id = askedId(params);
+      if (id === undefined) return { data: [], total: 0 };
+      const isHeld = Object.keys(await readItem(id)).some((key) => contentSet.has(key));
+      return isHeld ? { data: [{ [idField]: id } as unknown as T], total: 1 } : { data: [], total: 0 };
     },
 
     async getOne(id: string): Promise<T> {
-      const result: Record<string, unknown> = { [idField]: id };
-      for (const field of contentFields) {
-        try {
-          result[field] = await getBlob(id, field);
-        } catch {
-          // Field may not have been stored yet.
-        }
-      }
-      return result as T;
+      return (await readItem(id)) as T;
     },
 
     async create(data: Partial<T>): Promise<T> {
@@ -341,9 +378,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     },
 
     async delete(id: string): Promise<void> {
-      for (const field of contentFields) {
-        await deleteBlob(id, field);
-      }
+      await deleteBlobs(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {

@@ -311,6 +311,14 @@ HTTP 500 Internal Server Error on GET /api/kodokan/clips — {"error":"disk full
 
 A 404 or 410 on an item's own URL (`getOne`, `getVersioned`, `update`, `delete`) means that no item has this id: it is an `HttpNotFoundError`, an `HttpError` named `NotFound`, so `isNotFound` of `@zodal/store` 0.3 matches it. A server cannot say more than that: with a wrong `baseUrl` it answers 404 for every item too, and `getList` then rejects with a plain `HttpError`; and a server with no `PATCH` (or `PUT`, `DELETE`) route may answer 404 to every write, which then reads as a missing item although `getOne` finds it.
 
+### Content that cannot be read or deleted
+
+For `createHttpBlobProvider`, only a 404 or a 410 means that nothing is stored for a field: `getOne` then leaves the field out, and `delete` has nothing to do. Any other failure (a 5xx, a 403, a lost connection) rejects, so nothing that writes only what is absent can replace content it could not read. `getOne` reads every content field: one that cannot be read rejects the call, for the other fields too. `delete` tries every field before it rejects, so the call can be repeated; a backend that answers 405 to `DELETE` makes it reject. `getList` answers only whether an id is held (`{ field: idField, operator: 'eq' }`); any other filter is an error.
+
+With `urlFor` giving presigned S3 URLs, grant the signer `s3:ListBucket`: without it S3 answers 403, not 404, for an object that is not there.
+
+Behind `createBifurcatedProvider` of `@zodal/store` up to 0.2, `delete` and `update` pass over a failure of the content provider: the item goes, or is updated, and the content stays as it was. From 0.3 on they reject.
+
 ## Capabilities
 
 | Capability | Supported |
