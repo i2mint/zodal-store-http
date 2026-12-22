@@ -16,7 +16,7 @@
  * it to the factory directly.
  *
  * **Live options** (supplied in code, never shared or exported): `fetch`,
- * `toQuery`, `parseList`, `urlFor`, `contentTypeFor`, `uploadUrlFor`,
+ * `toQuery`, `parseList`, `conflictVersion`, `urlFor`, `contentTypeFor`, `uploadUrlFor`,
  * `validateContent`, `uploadFetch`, `init.signal`.
  *
  * **Data options that change capabilities**: `versioned` (http) reports
@@ -139,6 +139,7 @@ export const descriptor = defineProviderDescriptor({
     updateMethod: z.enum(['PATCH', 'PUT']).optional().meta({ description: "The method writes use. 'PUT' reads the item, merges and sends the whole (for a store that replaces). Default: 'PATCH'." }),
     conflictRetries: z.number().int().min(0).optional().meta({ description: 'With PUT: re-read and re-merge this many times after a 412 (another writer got in first). Default: 3.' }),
     ifMatch: z.enum(['auto', 'never']).optional().meta({ description: "With PUT: send the ETag read as If-Match ('auto', default) or never (a server that sends an ETag it does not honour on PUT)." }),
+    conflictVersion: fn<(status: number, body: string) => string | undefined>("Read the current version from a 412 answer. Default: the body's etag. Supply in code."),
     capabilities: serverCapabilities,
   }),
   // `versioned` is declared structurally, as the provider does: older @zodal/store lacks the field.
