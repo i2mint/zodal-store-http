@@ -216,7 +216,7 @@ describe('PUT update without `versioned`: no lost update between two writers', (
       return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: { ETag: '"same"' } });
     };
     const err = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 }).catch((e) => e);
-    // Not a lost race, so not a WriteConflictError: the server's own 412 comes through.
+    // Not known to be a lost race, so not a WriteConflictError: the server's own 412 comes through.
     expect(err).not.toBeInstanceOf(WriteConflictError);
     expect(err.status).toBe(412);
     expect(err.message).toContain("ifMatch: 'never'");
@@ -288,14 +288,21 @@ describe('PUT update without `versioned`: no lost update between two writers', (
     }
   });
 
-  it('an abort during the read-back is not swallowed', async () => {
-    let puts = 0;
-    const fetch = async (_u: string, init?: RequestInit) => {
-      if (init?.method === 'PUT') { puts++; return new Response(null, { status: 204 }); }
-      if (puts) throw new DOMException('stop', 'AbortError');
-      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+  it('an abort by the caller during the read-back rejects with its reason; one of the fetch\'s own does not', async () => {
+    const run = (readBack: (stop: AbortController) => Response) => {
+      const stop = new AbortController();
+      let puts = 0;
+      const fetch = async (_u: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') { puts++; return new Response(null, { status: 204 }); }
+        return puts ? readBack(stop) : new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+      };
+      return createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT', init: { signal: stop.signal } }).update('k', { a: 2 });
     };
-    await expect(createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 })).rejects.toThrow('stop');
+    const reason = new Error('left the page');
+    await expect(run((stop) => { stop.abort(reason); throw reason; })).rejects.toBe(reason);
+    const cutOff = (stop: AbortController) => new Response(new ReadableStream({ pull(c) { stop.abort(reason); c.error(reason); } }), { status: 200 });
+    await expect(run(cutOff)).rejects.toBe(reason);
+    await expect(run(() => { throw new DOMException('timed out', 'AbortError'); })).resolves.toMatchObject({ a: 2, b: 1 });
   });
 
   it('when the read-back fails for any reason after the write went through, the merged item sent is returned', async () => {
