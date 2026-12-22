@@ -81,11 +81,14 @@ describe('content that cannot be read or deleted is not missing', () => {
     await both.update('1', { ...item, name: 'b' }).catch(() => {});
     const ref = { _tag: 'ContentRef', field: 'body', itemId: '1' };
     await provider.update('1', { body: ref });
-    await expect(provider.update('2', { body: ref })).rejects.toThrow(/not content/);
+    await provider.update(1 as never, { body: ref }); // an id that is a number
+    await expect(provider.update('2', { thumb: 'new', body: ref })).rejects.toThrow(/not content/);
+    await expect(provider.create({ id: '1', body: ref })).rejects.toThrow(/not content/);
     await expect(provider.setContent('1', 'body', ref)).rejects.toThrow(/not content/);
     state.isOn = false;
     expect(text((await provider.getOne('1')).body)).toBe('precious');
     expect(text((await provider.getOne('1')).thumb)).toBe('small');
+    expect(await provider.getOne('2')).toEqual({ id: '2' }); // nothing half written
   });
 
   it('deleteMany waits for every item before it rejects', async () => {

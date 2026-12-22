@@ -159,6 +159,11 @@ const isMissingBlob = (err: unknown): boolean => err instanceof HttpError && (er
 const isContentRef = (value: unknown): value is ContentRef =>
   typeof value === 'object' && value !== null && (value as { _tag?: unknown })._tag === 'ContentRef';
 
+/** Stored as it is, a reference would replace the content it stands for. */
+function assertContent(id: string, field: string, value: unknown): void {
+  if (isContentRef(value)) throw new Error(`createHttpBlobProvider: '${field}' of ${id} was given a reference to content, not content`);
+}
+
 function sizeOf(content: unknown): number | undefined {
   if (content instanceof Uint8Array) return content.byteLength;
   if (content instanceof ArrayBuffer) return content.byteLength;
@@ -222,8 +227,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
   }
 
   async function putBlob(id: string, field: string, content: unknown, opts: ContentWriteOptions = {}): Promise<ContentRef> {
-    // Stored as it is, a reference would replace the content it stands for.
-    if (isContentRef(content)) throw new Error(`createHttpBlobProvider: '${field}' of ${id} is a reference to content, not content`);
+    assertContent(id, field, content);
     const { body, contentType } = toRequestBody(content);
     const mimeType = opts.mimeType ?? contentTypeFor?.(id, field, content) ?? contentType;
     const size = sizeOf(content);
@@ -346,13 +350,13 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     throw new Error(`createHttpBlobProvider.getList answers no filter but { field: '${idField}', operator: 'eq' }: it holds content only`);
   }
 
-  async function writeContentFields(id: string, data: Record<string, unknown>): Promise<void> {
-    for (const [field, value] of Object.entries(data)) {
-      if (!contentSet.has(field) || value === undefined) continue;
-      // An item read and written back holds references to its own content: unchanged.
-      if (isContentRef(value) && value.itemId === id && value.field === field) continue;
-      await putBlob(id, field, value);
-    }
+  /** Write the content among `data`. All of it is checked first, so a refused reference leaves nothing half written. */
+  async function writeContentFields(id: string, data: Record<string, unknown>, { isNew = false } = {}): Promise<void> {
+    // An item read and written back holds references to its own content: unchanged. A new item has none yet.
+    const isOwn = (field: string, value: unknown) => !isNew && isContentRef(value) && String(value.itemId) === String(id) && value.field === field;
+    const written = Object.entries(data).filter(([field, value]) => contentSet.has(field) && value !== undefined && !isOwn(field, value));
+    for (const [field, value] of written) assertContent(id, field, value);
+    for (const [field, value] of written) await putBlob(id, field, value);
   }
 
   return {
@@ -370,7 +374,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
 
     async create(data: Partial<T>): Promise<T> {
       const id = String(data[idField]);
-      await writeContentFields(id, data as Record<string, unknown>);
+      await writeContentFields(id, data as Record<string, unknown>, { isNew: true });
       return { [idField]: id } as unknown as T;
     },
 
