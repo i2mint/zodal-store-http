@@ -219,6 +219,7 @@ describe('PUT update without `versioned`: no lost update between two writers', (
     // Not a lost race, so not a WriteConflictError: the server's own 412 comes through.
     expect(err).not.toBeInstanceOf(WriteConflictError);
     expect(err.status).toBe(412);
+    expect(err.message).toContain("ifMatch: 'never'");
     expect(puts).toBe(1);
   });
 
@@ -255,6 +256,46 @@ describe('PUT update without `versioned`: no lost update between two writers', (
     const fetch = async (u: string, init?: RequestInit) => { if ((init?.method ?? 'GET') === 'GET') caches.push(init?.cache); return s.fetch(u, init); };
     await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 });
     expect(caches.slice(0, 2)).toEqual([undefined, 'no-cache']);
+  });
+
+  it('a caller\'s stricter cache mode is kept for that read', async () => {
+    for (const cache of ['no-store', 'reload'] as const) {
+      const caches: (string | undefined)[] = [];
+      let once = true;
+      const s = etagStore(() => { if (once) { once = false; s.write({ b: 7 }); } });
+      const fetch = async (u: string, init?: RequestInit) => { if ((init?.method ?? 'GET') === 'GET') caches.push(init?.cache); return s.fetch(u, init); };
+      await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT', init: { cache } }).update('k', { a: 2 });
+      expect(caches).toEqual([cache, cache, cache]);
+    }
+  });
+
+  it('never writes without If-Match after a 412: a re-read with no usable ETag is a conflict', async () => {
+    for (const second of [undefined, 'W/"r2"']) {
+      const puts: (string | null)[] = [];
+      const fetch = async (_u: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') {
+          const m = new Headers(init.headers).get('If-Match');
+          puts.push(m);
+          return new Response(null, { status: m ? 412 : 204 });
+        }
+        const etag = puts.length ? second : '"r1"';
+        return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200, headers: etag ? { ETag: etag } : {} });
+      };
+      const err = await createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 }).catch((e) => e);
+      expect(err).toBeInstanceOf(WriteConflictError);
+      expect(err.expected).toBe('"r1"');
+      expect(puts).toEqual(['"r1"']);
+    }
+  });
+
+  it('an abort during the read-back is not swallowed', async () => {
+    let puts = 0;
+    const fetch = async (_u: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') { puts++; return new Response(null, { status: 204 }); }
+      if (puts) throw new DOMException('stop', 'AbortError');
+      return new Response('{"id":"k","a":1,"b":1,"updatedAt":0}', { status: 200 });
+    };
+    await expect(createHttpProvider<Row>({ baseUrl: '/s', fetch, updateMethod: 'PUT' }).update('k', { a: 2 })).rejects.toThrow('stop');
   });
 
   it('when the read-back fails for any reason after the write went through, the merged item sent is returned', async () => {
