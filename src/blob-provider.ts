@@ -40,6 +40,7 @@
 import type { ContentRef } from '@zodal/core';
 import type {
   DataProvider,
+  GetListParams,
   GetListResult,
   ProviderCapabilities,
 } from '@zodal/store';
@@ -62,7 +63,11 @@ export interface HttpBlobProviderOptions {
   contentFields: string[];
   /** Field used as unique identifier. Default: `'id'`. */
   idField?: string;
-  /** `fetch` implementation. Default: `globalThis.fetch`. Inject to mock or wrap. */
+  /**
+   * `fetch` implementation. Default: `globalThis.fetch`. Inject to mock or wrap. A wrapper must return
+   * the response whatever its status, as `fetch` does: this provider reads a 404 as "nothing stored",
+   * and an error thrown in its place as a failure.
+   */
   fetch?: FetchLike;
   /** Base `RequestInit` for every request — headers, `credentials: 'include'`, `signal`. */
   init?: RequestInit;
@@ -148,6 +153,17 @@ export interface ContentWriteOptions {
   hash?: string;
 }
 
+/** Did the server say that nothing is stored there? Only a 404 or a 410 says so. */
+const isMissingBlob = (err: unknown): boolean => err instanceof HttpError && (err.status === 404 || err.status === 410);
+
+const isContentRef = (value: unknown): value is ContentRef =>
+  typeof value === 'object' && value !== null && (value as { _tag?: unknown })._tag === 'ContentRef';
+
+/** Stored as it is, a reference would replace the content it stands for. */
+function assertContent(id: string, field: string, value: unknown): void {
+  if (isContentRef(value)) throw new Error(`createHttpBlobProvider: '${field}' of ${id} was given a reference to content, not content`);
+}
+
 function sizeOf(content: unknown): number | undefined {
   if (content instanceof Uint8Array) return content.byteLength;
   if (content instanceof ArrayBuffer) return content.byteLength;
@@ -211,6 +227,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
   }
 
   async function putBlob(id: string, field: string, content: unknown, opts: ContentWriteOptions = {}): Promise<ContentRef> {
+    assertContent(id, field, content);
     const { body, contentType } = toRequestBody(content);
     const mimeType = opts.mimeType ?? contentTypeFor?.(id, field, content) ?? contentType;
     const size = sizeOf(content);
@@ -266,7 +283,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     try {
       response = await httpRequest(doFetch, { method: 'HEAD', url, init });
     } catch (err) {
-      if (err instanceof HttpError && (err.status === 404 || err.status === 410)) return null;
+      if (isMissingBlob(err)) return null;
       throw err;
     }
     const ref: ContentRef = { _tag: 'ContentRef', field, itemId: id, url };
@@ -278,51 +295,86 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
   }
 
   async function getBlob(id: string, field: string): Promise<Uint8Array> {
-    const response = await httpRequest(doFetch, {
-      method: 'GET',
-      url: await readUrl(id, field),
-      init,
-    });
+    return readBytes(await readUrl(id, field));
+  }
+
+  async function readBytes(url: string): Promise<Uint8Array> {
+    const response = await httpRequest(doFetch, { method: 'GET', url, init });
     return new Uint8Array(await response.arrayBuffer());
   }
 
-  async function deleteBlob(id: string, field: string): Promise<void> {
-    try {
-      await httpRequest(doFetch, { method: 'DELETE', url: writeUrl(id, field), init });
-    } catch {
-      // swallow — the blob may never have existed
-    }
-  }
-
-  async function writeContentFields(id: string, data: Record<string, unknown>): Promise<void> {
-    for (const [field, value] of Object.entries(data)) {
-      if (contentSet.has(field) && value !== undefined) {
-        await putBlob(id, field, value);
+  /**
+   * Delete every content field of an item; one that was never stored is no failure. Any other failure
+   * does not keep the other fields: the first is thrown once all were tried. Content left behind
+   * without a word would go to a later item with this id.
+   */
+  async function deleteBlobs(id: string): Promise<void> {
+    const failures: unknown[] = [];
+    for (const field of contentFields) {
+      try {
+        await httpRequest(doFetch, { method: 'DELETE', url: writeUrl(id, field), init });
+      } catch (err) {
+        if (!isMissingBlob(err)) failures.push(err);
       }
     }
+    if (failures.length > 0) throw failures[0];
+  }
+
+  /**
+   * Item `id`'s stored fields. Only "nothing stored there" leaves a field out. Any other failure is
+   * thrown: read as "no content", it would let a caller that writes only what is absent replace it.
+   */
+  async function readItem(id: string): Promise<Record<string, unknown>> {
+    const result: Record<string, unknown> = { [idField]: id };
+    for (const field of contentFields) {
+      const url = await readUrl(id, field); // a 404 of `urlFor` itself is a failure: not in the `try`
+      try {
+        result[field] = await readBytes(url);
+      } catch (err) {
+        if (!isMissingBlob(err)) throw err;
+      }
+    }
+    return result;
+  }
+
+  /**
+   * The id a list call asks about, or `undefined` for a call without a filter. The bifurcated provider of
+   * `@zodal/store` 0.2 asks "do you hold this id?" when `getOne` fails, and takes a total of 0 for "no
+   * content", which `ifAbsent` then replaces. So a filter that cannot be answered here (another `idField`
+   * than this provider's, for one) is an error, never a 0.
+   */
+  function askedId(params?: GetListParams): string | undefined {
+    const filter = params?.filter as { field?: unknown; operator?: unknown; value?: unknown } | undefined;
+    if (filter == null) return undefined;
+    if (filter.field === idField && filter.operator === 'eq' && filter.value != null) return String(filter.value);
+    throw new Error(`createHttpBlobProvider.getList answers no filter but { field: '${idField}', operator: 'eq' }: it holds content only`);
+  }
+
+  /** Write the content among `data`. All of it is checked first, so a refused reference leaves nothing half written. */
+  async function writeContentFields(id: string, data: Record<string, unknown>, { isNew = false } = {}): Promise<void> {
+    // An item read and written back holds references to its own content: unchanged. A new item has none yet.
+    const isOwn = (field: string, value: unknown) => !isNew && isContentRef(value) && String(value.itemId) === String(id) && value.field === field;
+    const written = Object.entries(data).filter(([field, value]) => contentSet.has(field) && value !== undefined && !isOwn(field, value));
+    for (const [field, value] of written) assertContent(id, field, value);
+    for (const [field, value] of written) await putBlob(id, field, value);
   }
 
   return {
-    async getList(): Promise<GetListResult<T>> {
-      // Content-only provider — the metadata provider does the listing.
-      return { data: [], total: 0 };
+    async getList(params?: GetListParams): Promise<GetListResult<T>> {
+      // Content-only provider: the metadata provider does the listing. This one says only whether it holds an id.
+      const id = askedId(params);
+      if (id === undefined) return { data: [], total: 0 };
+      const isHeld = Object.keys(await readItem(id)).some((key) => contentSet.has(key));
+      return isHeld ? { data: [{ [idField]: id } as unknown as T], total: 1 } : { data: [], total: 0 };
     },
 
     async getOne(id: string): Promise<T> {
-      const result: Record<string, unknown> = { [idField]: id };
-      for (const field of contentFields) {
-        try {
-          result[field] = await getBlob(id, field);
-        } catch {
-          // Field may not have been stored yet.
-        }
-      }
-      return result as T;
+      return (await readItem(id)) as T;
     },
 
     async create(data: Partial<T>): Promise<T> {
       const id = String(data[idField]);
-      await writeContentFields(id, data as Record<string, unknown>);
+      await writeContentFields(id, data as Record<string, unknown>, { isNew: true });
       return { [idField]: id } as unknown as T;
     },
 
@@ -341,13 +393,13 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     },
 
     async delete(id: string): Promise<void> {
-      for (const field of contentFields) {
-        await deleteBlob(id, field);
-      }
+      await deleteBlobs(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await Promise.all(ids.map((id) => this.delete(id)));
+      // Wait for all, also when one fails: one still under way could remove what the caller stores next.
+      const results = await Promise.allSettled(ids.map((id) => this.delete(id)));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     },
 
     getCapabilities(): ProviderCapabilities {
