@@ -111,7 +111,7 @@ createHttpProvider({
 });
 ```
 
-> **Cost.** With `serverPagination: true`, a query whose filter, search or sort the server does not take reads every row (`scanPageSize` per request) and is filtered, sorted and paged client-side: a page of the server's, filtered here, would hold only its own matches. The answer is right, but each such query costs the whole collection, so delegate what your app uses.
+> **Cost.** With `serverPagination: true`, a query whose filter, search or sort the server does not take reads every row (`scanPageSize` per request) and is filtered, sorted and paged client-side: a page of the server's, filtered here, would hold only its own matches. The answer is right, but each such query costs the whole collection (5000 rows are 50 requests, one after another), so delegate what your app uses.
 
 ### The default query convention
 
@@ -148,7 +148,7 @@ createHttpProvider({
 - a **bare array**, `[{...}, {...}]` — `total` from the `X-Total-Count` header if present;
 - an **envelope**, `{ data: [...], total: 123 }`.
 
-**No total from a server that paginates.** `getList` then reports what the page shows: the exact count on the last page, and one more than the rows up to here when more may follow, so a pager offers the next page and a caller that reads until `total` goes on. After a page shorter than asked (the last one, or a server that caps its page size) one extra request, for the row after it, tells which. Send `X-Total-Count` for a real count. A `parseList` of yours leaves `total` out when it does not know; it should not report the page's length.
+**No total from a server that paginates.** `getList` then reports the count on the last page, and enough for one more page when more may follow, so a pager offers it and a caller that reads until `total` goes on. After a page shorter than asked (the last one, or a server with a page size of its own) one extra request tells which; a full page costs nothing extra; a page past the end costs a few requests, to find the end. Send `X-Total-Count` for a real count. A `parseList` of yours leaves `total` out when it does not know; it should not report the page's length.
 
 Anything else is one option away:
 

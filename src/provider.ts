@@ -50,7 +50,7 @@ const DEFAULT_SCAN_PAGE_SIZE = 100;
 export interface ParsedList<T> {
   data: T[];
   /** Every item that matches, not only this page's. */
-  total?: number;
+  total?: number | undefined;
 }
 
 /** What a list endpoint may hand back, before `parseList` normalizes it. */
@@ -140,10 +140,11 @@ export interface HttpProviderOptions<T> {
    *   when present;
    * - an **envelope** `{ data: [...], total: 123 }`.
    *
-   * With `serverPagination` and no total, `getList` reports what the page shows: the exact count on
-   * the last page, and one more than the rows up to here when more follow (so a pager offers the
-   * next page and a caller that reads until `total` goes on). A page shorter than asked is either
-   * the last or a server's cap on page size: one extra request, for the row after it, tells which.
+   * With `serverPagination` and no total, `getList` reports the count on the last page, and enough
+   * for one more page when more may follow (so a pager offers it and a caller that reads until
+   * `total` goes on). A full page costs nothing extra. A page shorter than asked is either the last
+   * or the server's own page size: one extra request tells which. A page past the end costs a few,
+   * to find the end. A server that repeats its last page past the end never shows one.
    *
    * Anything else (`{ items, count }`, JSON:API, a cursor envelope) is a one-liner here.
    */
@@ -160,12 +161,14 @@ export interface HttpProviderOptions<T> {
    * With `serverPagination: true`, a query whose filter, search or sort the server does *not*
    * take cannot use the server's pages (each would hold only its own matches): the provider then
    * reads every row, `scanPageSize` at a time, and filters, sorts and pages them itself. The
-   * answer is right but costs the whole collection, so delegate what your app uses.
+   * answer is right but costs the whole collection, so delegate what your app uses. Rows are told
+   * apart by `idField`, which must be unique (by their whole content without it).
    */
   capabilities?: Partial<ProviderCapabilities>;
   /**
    * With `serverPagination`: rows asked for per request when a query needs every row (see
-   * `capabilities`). Default: 100. A server that caps its pages lower is followed at its size.
+   * `capabilities`). Default: 100. A server that caps its pages lower is followed at its size; one
+   * that refuses this size (400 or 422) is asked for the page size of the call instead.
    */
   scanPageSize?: number;
 }
@@ -239,10 +242,11 @@ async function _defaultParseList<T>(response: Response): Promise<ParsedList<T>> 
   );
 }
 
-/** Did the caller give up on the request (`init.signal`), rather than the request fail? */
-function _isAbort(err: unknown, init: RequestInit | undefined): boolean {
-  return !!init?.signal?.aborted || (err as { name?: unknown } | null)?.name === 'AbortError';
-}
+/** Is `err` the server's answer with one of these statuses? */
+const _hasStatus = (err: unknown, ...statuses: number[]): boolean => err instanceof HttpError && statuses.includes(err.status);
+
+/** Does the filter let every item through (`{ and: [] }`, what an "All" view may send)? */
+const _isEmptyFilter = (filter: FilterExpression): boolean => 'and' in filter && filter.and.every(_isEmptyFilter);
 
 /**
  * Run one request per id in parallel, skipping ids the server answers 404 for.
@@ -354,42 +358,117 @@ export function createHttpProvider<T extends Record<string, any>>(
     return { delegated, skip };
   }
 
-  /** One list request; `total` is undefined when the server does not say (or says nonsense). */
+  /** One list request; `total` is undefined when the server does not say (or says less than it sent). */
   async function fetchList(delegated: GetListParams): Promise<ParsedList<T>> {
-    const response = await httpRequest(doFetch, { method: 'GET', url: withQuery(baseUrl, toQuery(delegated)), init });
-    const { data, total } = await parseList(response);
-    return { data, total: typeof total === 'number' && total >= 0 ? total : undefined };
+    try {
+      const response = await httpRequest(doFetch, { method: 'GET', url: withQuery(baseUrl, toQuery(delegated)), init });
+      const { data, total } = await parseList(response);
+      const count = typeof total === 'string' && (total as string).trim() ? Number(total) : total; // a SQL count, often
+      return { data, total: typeof count === 'number' && count >= data.length ? count : undefined };
+    } catch (err) {
+      // Past the last page some servers answer "not found" rather than an empty page.
+      if (_hasStatus(err, 404, 416) && (delegated.pagination?.page ?? 1) > 1) return { data: [] };
+      throw err;
+    }
   }
+
+  /** What tells a row from another: its id, or all of it when it has none. */
+  const keyOf = (row: T): unknown => row[idField] ?? JSON.stringify(row);
 
   /** The total to report for a page the server sent without one. See `HttpProviderOptions.parseList`. */
-  async function totalFromPage(delegated: GetListParams, length: number): Promise<number> {
-    if (!delegated.pagination) return length;
-    const { page, pageSize } = delegated.pagination;
-    const upToHere = (page - 1) * pageSize + length;
-    if (length === 0) return upToHere;
-    if (length >= pageSize) return upToHere + 1;
-    // Short: the last page, or the server's cap. The row after it tells; if asking fails (a server
-    // that refuses that page size), say more may follow, since a caller that stops early loses rows.
-    const next = await fetchList({ ...delegated, pagination: { page: upToHere + 1, pageSize: 1 } }).catch((err) => {
-      if (_isAbort(err, init)) throw err;
-      return undefined;
-    });
-    return next && next.data.length === 0 ? upToHere : upToHere + 1;
+  async function totalFromPage(delegated: GetListParams, data: T[]): Promise<number> {
+    const length = data.length;
+    const { page, pageSize } = delegated.pagination ?? { page: 1, pageSize: length };
+    const read = async (at: number, size: number) => (await fetchList({ ...delegated, pagination: { page: at, pageSize: size } })).data;
+    const moreFollow = page * pageSize + 1;
+    if (page === 1) {
+      if (length === 0) return 0;
+      if (delegated.pagination && length >= pageSize) return moreFollow;
+      // Short: all there is, or the server's own page size. The next page at this size tells.
+      const seen = new Set(data.map(keyOf));
+      try {
+        return (await read(2, length)).some((row) => !seen.has(keyOf(row))) ? moreFollow : length;
+      } catch (err) {
+        // It refuses that size, so it cannot be asked: a caller that stops early loses rows.
+        if (_hasStatus(err, 400, 422)) return moreFollow;
+        throw err;
+      }
+    }
+    if (length >= pageSize) return moreFollow;
+    // Short, or past the end: the first page says how long this server's pages are.
+    const full = (await read(1, pageSize)).length;
+    if (length > 0) return length < full ? (page - 1) * full + length : moreFollow;
+    let last = { page: 1, length: full };
+    for (let end = page; end - last.page > 1; ) {
+      const middle = Math.floor((last.page + end) / 2);
+      const found = (await read(middle, pageSize)).length;
+      if (found) last = { page: middle, length: found };
+      else end = middle;
+    }
+    return (last.page - 1) * full + last.length;
   }
 
-  /** Every row of a query a paginating server answers, each once, reading page after page. */
-  async function fetchAll(delegated: GetListParams): Promise<T[]> {
-    const rows = new Map<unknown, T>();
-    let pageSize = scanPageSize;
+  /**
+   * Every row of a query a paginating server answers, page after page. The rules are those of
+   * `walkPages` in `@zodal/store` (which the versions this package accepts do not export): the walk
+   * ends at the server's total, on an empty page, or on pages with nothing new (at once with no
+   * total, at the second in a row with one). A short page may be the server's own cap: the walk
+   * goes on at that size, from the position read, and goes back when that brings nothing.
+   */
+  async function fetchAll(delegated: GetListParams, callerPageSize: number | undefined): Promise<T[]> {
+    const rows: T[] = [];
+    const seen = new Set<unknown>();
+    let size = scanPageSize;
+    let known: number | undefined;
+    let stale = 0;
+    let undo: { size: number; page: number } | undefined;
+    let mayBeCapped = true;
     for (let page = 1; ; page++) {
-      const { data, total } = await fetchList({ ...delegated, pagination: { page, pageSize } });
-      const before = rows.size;
-      for (const row of data) rows.set(row[idField] ?? row, row);
-      // Nothing new: past the end, or a server that repeats itself.
-      if (rows.size === before || (total !== undefined && rows.size >= total)) return [...rows.values()];
-      // A short first page that is not everything is the server's own cap: go on at that size.
-      if (page === 1 && data.length < pageSize) pageSize = data.length;
+      let answer: ParsedList<T>;
+      try {
+        answer = await fetchList({ ...delegated, pagination: { page, pageSize: size } });
+      } catch (err) {
+        if (!_hasStatus(err, 400, 422)) throw err;
+        // A page size it refuses: back to the one it took, or to the one the app uses.
+        if (undo) {
+          ({ size, page } = undo);
+          undo = undefined;
+          mayBeCapped = false;
+        } else if (page === 1 && callerPageSize !== undefined && callerPageSize < size) {
+          size = callerPageSize;
+          page = 0;
+        } else throw err;
+        continue;
+      }
+      const { data } = answer;
+      // A `parseList` may still report the page's length for want of a total: not taken for one here.
+      known = options.parseList && answer.total === data.length ? undefined : answer.total;
+      const fresh = data.filter((row) => !seen.has(keyOf(row)));
+      rows.push(...fresh);
+      for (const row of fresh) seen.add(keyOf(row));
+      if (known !== undefined && rows.length >= known) return rows;
+      if (undo) {
+        const back = undo;
+        undo = undefined;
+        if (data.length < size && !fresh.length) {
+          ({ size, page } = back);
+          mayBeCapped = false;
+          continue;
+        }
+      }
+      stale = fresh.length ? 0 : stale + 1;
+      if (!data.length || stale >= (known === undefined ? 1 : 2)) break;
+      if (mayBeCapped && data.length < size) {
+        undo = { size, page };
+        const position = (page - 1) * size + data.length;
+        size = data.length;
+        page = Math.floor(position / size); // the next page starts at or before the position read
+      }
     }
+    if (known !== undefined && rows.length < known) {
+      console.warn(`[zodal] ${baseUrl}: read ${rows.length} rows of the ${known} the server counts; it repeats or hides some`);
+    }
+    return rows;
   }
 
   async function getOneItem(id: string): Promise<T> {
@@ -527,15 +606,16 @@ export function createHttpProvider<T extends Record<string, any>>(
 
   return {
     ...(options.versioned ? versionedMethods : {}),
-    async getList(params: GetListParams): Promise<GetListResult<T>> {
+    async getList(asked: GetListParams): Promise<GetListResult<T>> {
+      const params = asked.filter && _isEmptyFilter(asked.filter) ? { ...asked, filter: undefined } : asked;
       const { delegated, skip } = planQuery(params);
       if (skip.paginate) {
         // The server did everything, and only it knows the true (pre-pagination) total.
         const { data, total } = await fetchList(delegated);
-        return { data, total: total ?? (await totalFromPage(delegated, data.length)) };
+        return { data, total: total ?? (await totalFromPage(delegated, data)) };
       }
       // Whatever the server did not do, do here, over every row. Items are parsed fresh per response.
-      const rows = capabilities.serverPagination ? await fetchAll(delegated) : (await fetchList(delegated)).data;
+      const rows = capabilities.serverPagination ? await fetchAll(delegated, params.pagination?.pageSize) : (await fetchList(delegated)).data;
       const local = applyQuery(rows, params, { searchFields, skip });
       return { data: local.data, total: local.total };
     },

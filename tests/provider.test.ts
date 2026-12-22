@@ -8,7 +8,7 @@
  * not the server, did the work. The delegation tests assert the mirror image.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createHttpProvider } from '../src/provider.js';
 import { HttpError } from '../src/http.js';
 import { createMockBackend, type Item } from './mock-backend.js';
@@ -351,71 +351,134 @@ describe('createHttpProvider — server-side delegation', () => {
 });
 
 describe('createHttpProvider — a paginating server (#16, #17)', () => {
+  type Page = { page: number; pageSize: number };
+  type Answer = { rows: Item[]; status?: number };
   const many = (n: number): Item[] => Array.from({ length: n }, (_, i) => ({ id: `i${i}`, name: i % 10 ? 'plain' : 'rare', priority: i }));
-  const paged = { capabilities: { serverPagination: true } };
-  const page = (page: number, pageSize: number) => ({ pagination: { page, pageSize } });
+  const slice = (rows: Item[], start: number, count: number): Answer => ({ rows: rows.slice(start, start + count) });
+  /** How servers page: from the rows and what was asked, what they answer. */
+  const SERVERS: Record<string, (rows: Item[], p: Page) => Answer> = {
+    'as asked': (rows, { page, pageSize }) => slice(rows, (page - 1) * pageSize, pageSize),
+    'at most 7, offset by its own size': (rows, { page, pageSize }) => slice(rows, (page - 1) * Math.min(pageSize, 7), Math.min(pageSize, 7)),
+    'at most 7, offset by the size asked': (rows, { page, pageSize }) => slice(rows, (page - 1) * pageSize, Math.min(pageSize, 7)),
+    'always 10': (rows, { page }) => slice(rows, (page - 1) * 10, 10),
+    '404 past the end': (rows, { page, pageSize }) => ((page - 1) * pageSize >= rows.length && page > 1 ? { rows: [], status: 404 } : slice(rows, (page - 1) * pageSize, pageSize)),
+    'refuses a size it does not list': (rows, { page, pageSize }) => ([5, 10, 50].includes(pageSize) ? slice(rows, (page - 1) * pageSize, pageSize) : { rows: [], status: 422 }),
+  };
+  function serve(rows: Item[], server: (rows: Item[], p: Page) => Answer, { withTotal = false, parseList }: { withTotal?: boolean; parseList?: (r: Response) => never } = {}) {
+    const calls: string[] = [];
+    const fetch = async (url: string) => {
+      if (calls.push(url) > 200) throw new Error('endless');
+      const q = new URL(url, 'http://h').searchParams;
+      const { rows: out, status = 200 } = server(rows, { page: Number(q.get('page') ?? 1), pageSize: Number(q.get('pageSize') ?? 10) });
+      return new Response(JSON.stringify(withTotal ? { data: out, total: rows.length } : out), { status });
+    };
+    return { calls, provider: createHttpProvider<Item>({ baseUrl: '/s', fetch, capabilities: { serverPagination: true }, ...(parseList ? { parseList } : {}) }) };
+  }
+  const at = (page: number, pageSize: number) => ({ pagination: { page, pageSize } });
+  const rare = { filter: { field: 'name', operator: 'eq', value: 'rare' } } as const;
 
-  it.each([['array', {}], ['envelope', { shape: 'envelope', noTotal: true }]] as const)('with no total (%s), says whether more follows, and the count at the end', async (_n, shape) => {
-    const backend = createMockBackend({ seed: many(30), honor: { pagination: true }, ...shape });
-    const p = makeProvider(backend, paged);
-    expect((await p.getList(page(1, 10))).total).toBe(11);
-    expect(backend.calls).toHaveLength(1); // a full page costs nothing extra
-    expect((await p.getList(page(4, 9))).total).toBe(30); // rows 28 to 30: the last page
-    expect((await p.getList(page(4, 10))).total).toBe(30);
-    expect((await makeProvider(createMockBackend({ honor: { pagination: true } }), paged).getList(page(1, 10))).total).toBe(0);
+  describe.each(Object.entries(SERVERS))('a server that pages: %s', (_name, server) => {
+    it.each([0, 5, 10, 14, 35, 50, 107])('%i rows: a local filter, search or sort sees every row', async (n) => {
+      for (const withTotal of [false, true]) {
+        const { provider } = serve(many(n), server, { withTotal });
+        const expected = many(n).filter((r) => r.name === 'rare').map((r) => r.id);
+        const all = await provider.getList({ ...rare, ...at(1, 10) });
+        expect([all.data.map((r) => r.id), all.total]).toEqual([expected.slice(0, 10), expected.length]);
+        const top = await provider.getList({ sort: [{ id: 'priority', desc: true }], ...at(2, 5) });
+        expect([top.data.map((r) => r.priority), top.total]).toEqual([many(n).map((r) => r.priority).reverse().slice(5, 10), n]);
+      }
+    });
+
+    it.each([0, 5, 10, 14, 35, 50])('%i rows, no total: a caller that reads until `total` gets them all, and stops', async (n) => {
+      const { provider } = serve(many(n), server);
+      const pageSize = server === SERVERS['at most 7, offset by the size asked'] ? 7 : 10; // asked for more, it skips rows whoever walks
+      const got: string[] = [];
+      let page = 1;
+      for (let total = 1; got.length < total; page++) {
+        const answer = await provider.getList(at(page, pageSize));
+        got.push(...answer.data.map((r) => r.id));
+        total = answer.total;
+        expect(page).toBeLessThan(20);
+      }
+      expect(got).toEqual(many(n).map((r) => r.id));
+      expect((await provider.getList(at(page + 5, pageSize))).total).toBe(n); // past the end: the count
+    });
   });
 
-  it('a page cut short by the server does not read as the last one', async () => {
-    const backend = createMockBackend({ seed: many(30), honor: { pagination: true }, maxPageSize: 10 });
-    const first = await makeProvider(backend, paged).getList(page(1, 500));
-    expect([first.data.length, first.total]).toEqual([10, 11]);
+  it('a full page says one more page may follow, at no extra cost; the last one gives the count', async () => {
+    const { provider, calls } = serve(many(30), SERVERS['as asked']!);
+    expect((await provider.getList(at(1, 10))).total).toBe(11);
+    expect(calls).toHaveLength(1);
+    expect((await provider.getList(at(4, 9))).total).toBe(30);
+    expect(calls).toHaveLength(3);
   });
 
-  it('if the row after a short page cannot be asked for, more may follow; an abort is not an answer', async () => {
-    const backend = createMockBackend({ seed: many(3), honor: { pagination: true } });
-    const failing = (error: Error) => ({ fetch: async (url: string, init?: RequestInit) => { if (url.includes('pageSize=1&') || url.endsWith('pageSize=1')) throw error; return backend.fetch(url, init); } });
-    expect((await makeProvider(backend, { ...paged, ...failing(new TypeError('refused')) }).getList(page(1, 10))).total).toBe(4);
-    await expect(makeProvider(backend, { ...paged, ...failing(new DOMException('stop', 'AbortError')) }).getList(page(1, 10))).rejects.toThrow('stop');
+  it('a short first page offers the next one to a pager when the server has more', async () => {
+    for (const name of ['at most 7, offset by its own size', 'at most 7, offset by the size asked', 'always 10']) {
+      expect((await serve(many(30), SERVERS[name]!).provider.getList(at(1, 25))).total, name).toBe(26);
+      expect((await serve(many(5), SERVERS[name]!).provider.getList(at(1, 25))).total, name).toBe(5);
+      const all = await serve(many(30), SERVERS[name]!).provider.getList({});
+      expect(all.total, name).toBeGreaterThan(all.data.length);
+    }
   });
 
-  it('a total the server sends is reported as is', async () => {
-    const backend = createMockBackend({ seed: many(30), shape: 'envelope', honor: { pagination: true } });
-    expect((await makeProvider(backend, paged).getList(page(2, 10))).total).toBe(30);
-    expect(backend.calls).toHaveLength(1);
+  it('a total the server sends is used: as a number or as text, but not one smaller than the page', async () => {
+    const answer = (total: unknown) =>
+      createHttpProvider<Item>({ baseUrl: '/s', capabilities: { serverPagination: true }, fetch: async () => new Response(JSON.stringify({ data: many(10), total })) }).getList(at(2, 10));
+    expect((await answer(30)).total).toBe(30);
+    expect((await answer('30')).total).toBe(30);
+    expect((await answer(0)).total).toBe(21);
   });
 
-  it.each([
-    ['no total, capped pages', { maxPageSize: 7 }],
-    ['no total', {}],
-    ['a total, capped pages', { shape: 'envelope', maxPageSize: 7 }],
-    ['a total', { shape: 'envelope' }],
-  ] as const)('filters, searches and sorts over every row, then pages (%s)', async (_n, server) => {
-    const backend = createMockBackend({ seed: many(45), honor: { pagination: true }, ...server });
-    const p = makeProvider(backend, { ...paged, scanPageSize: 20 });
-    const rare = { filter: { field: 'name', operator: 'eq', value: 'rare' } } as const;
-    const second = await p.getList({ ...rare, ...page(2, 2) });
-    expect([second.data.map((d) => d.id), second.total]).toEqual([['i20', 'i30'], 5]);
-    expect(backend.urls().every((u) => !u.includes('filter='))).toBe(true);
-    expect((await p.getList(rare)).data).toHaveLength(5);
-    expect((await p.getList({ search: 'rare', ...page(1, 3) })).total).toBe(5);
-    const top = await p.getList({ sort: [{ id: 'priority', desc: true }], ...page(1, 2) });
-    expect([top.data.map((d) => d.id), top.total]).toEqual([['i44', 'i43'], 45]);
+  it('a failure of the extra request is a failure', async () => {
+    const provider = createHttpProvider<Item>({
+      baseUrl: '/s',
+      capabilities: { serverPagination: true },
+      fetch: async (url) => (url.includes('page=2') ? new Response('slow down', { status: 429 }) : new Response(JSON.stringify(many(3)))),
+    });
+    await expect(provider.getList(at(1, 10))).rejects.toMatchObject({ status: 429 });
   });
 
-  it('sends the server what it does take while reading every row for the rest', async () => {
+  it('ends on a server that repeats itself, with ids or without', async () => {
+    const rows = many(5).map(({ id: _id, ...rest }) => rest as Item);
+    for (const data of [many(5), rows]) {
+      const { provider, calls } = serve(data, (all) => ({ rows: all }));
+      expect((await provider.getList({ search: 'plain', ...at(1, 2) })).total).toBe(4);
+      expect(calls).toHaveLength(2);
+      const clamped = serve(data, (all, { page, pageSize }) => slice(all, (Math.min(page, Math.ceil(all.length / pageSize)) - 1) * pageSize, pageSize));
+      expect((await clamped.provider.getList({ search: 'plain', ...at(1, 2) })).total).toBe(4);
+    }
+  });
+
+  it('a parseList that reports the length of the page as the total loses no row to a local sort', async () => {
+    const parseList = (async (r: Response) => { const data = await r.json(); return { data, total: data.length }; }) as never;
+    const { provider } = serve(many(250), SERVERS['as asked']!, { parseList });
+    const page5 = await provider.getList({ sort: [{ id: 'priority', desc: false }], ...at(5, 25) });
+    expect([page5.data[0]!.id, page5.total]).toEqual(['i100', 250]);
+  });
+
+  it('says so when the server counts more rows than it gives', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const fetch = async (url: string) => new Response(JSON.stringify({ data: url.includes('page=1&') ? many(4) : [], total: 9 }));
+      const provider = createHttpProvider<Item>({ baseUrl: '/s', fetch, capabilities: { serverPagination: true } });
+      expect((await provider.getList({ search: 'i' })).data).toHaveLength(4);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('4 rows of the 9'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('sends the server what it does take while reading every row for the rest; an empty filter is none', async () => {
     const backend = createMockBackend({ seed: many(45), shape: 'envelope', honor: { pagination: true, filter: true } });
     const p = makeProvider(backend, { capabilities: { serverPagination: true, serverFilter: true } });
-    const { data, total } = await p.getList({ filter: { field: 'name', operator: 'eq', value: 'rare' }, sort: [{ id: 'priority', desc: true }], ...page(1, 2) });
+    const { data, total } = await p.getList({ ...rare, sort: [{ id: 'priority', desc: true }], ...at(1, 2) });
     expect([data.map((d) => d.id), total]).toEqual([['i40', 'i30'], 5]);
     expect(backend.calls).toHaveLength(1);
     expect(backend.last().url).toContain('filter=');
-  });
-
-  it('stops on a server that ignores the page asked for', async () => {
-    const backend = createMockBackend({ seed: many(5) });
-    const { total } = await makeProvider(backend, paged).getList({ search: 'plain', ...page(1, 2) });
-    expect(total).toBe(4);
-    expect(backend.calls).toHaveLength(2);
+    const all = serve(many(250), SERVERS['as asked']!, { withTotal: true });
+    expect((await all.provider.getList({ filter: { and: [] }, ...at(1, 10) })).total).toBe(250);
+    expect(all.calls).toEqual(['/s?page=1&pageSize=10']);
   });
 
   it('refuses a scanPageSize that is not a whole number >= 1', () => {
