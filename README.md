@@ -111,7 +111,7 @@ createHttpProvider({
 });
 ```
 
-> **Cost.** With `serverPagination: true`, a query whose filter, search or sort the server does not take reads every row (`scanPageSize` per request) and is filtered, sorted and paged client-side: a page of the server's, filtered here, would hold only its own matches. The answer is right, but each such query costs the whole collection (5000 rows are about 50 requests, one after another; more when the server caps its pages or leaves rows out of them), so delegate what your app uses.
+> **Cost.** With `serverPagination: true`, a query whose filter, search or sort the server does not take reads every row (`scanPageSize` per request) and is filtered, sorted and paged client-side: a page of the server's, filtered here, would hold only its own matches. The answer covers every row the server hands out page by page (one that refuses pages past some limit gets a console warning), but each such query costs the whole collection (at least two or three requests when the server sends no total; 5000 rows are about 50 requests, one after another; more when the server caps its pages or leaves rows out of them), so delegate what your app uses.
 
 ### The default query convention
 
@@ -148,7 +148,7 @@ createHttpProvider({
 - a **bare array**, `[{...}, {...}]` — `total` from the `X-Total-Count` header if present;
 - an **envelope**, `{ data: [...], total: 123 }`, or without `total` and with the same header.
 
-**No total from a server that paginates.** `getList` then reports the count on the last page, and enough for one more page when more may follow, so a pager offers it and a caller that reads until `total` goes on. A full page costs nothing extra. After a page of another length (the last one, or a server with a page size of its own) one or two extra requests tell which; a page past the end costs a few, to find the end. Send `X-Total-Count` for a real count. A `parseList` of yours leaves `total` out when it does not know; it should not report the page's length.
+**No total from a server that paginates.** `getList` then reports the count on the last page, and enough for one more page when more may follow, so a pager offers it and a caller that reads until `total` goes on. A full page costs nothing extra. After a page of another length (the last one, or a server with a page size of its own) one or two extra requests tell which; a page past the end costs a few, to find the end. The count supposes pages of one length, so a caller that reads page after page also stops on an empty page or one with nothing new (`walkPages` in `@zodal/store` does). Send `X-Total-Count` for a real count. A `parseList` of yours leaves `total` out when it does not know; it should not report the page's length.
 
 Anything else is one option away:
 

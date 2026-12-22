@@ -442,7 +442,52 @@ describe('createHttpProvider — a paginating server (#16, #17)', () => {
     await expect(page1(401)).rejects.toMatchObject({ status: 401 });
   });
 
-  it.each(['null', '{"data":null}', ''])('an empty page written as %j ends the list', async (body) => {
+  it('a blank 200 is no list, whatever pages; `null` and 204 are empty ones', async () => {
+    const list = (res: () => Response) => createHttpProvider<Item>({ baseUrl: '/s', fetch: async () => res() }).getList({});
+    await expect(list(() => new Response(''))).rejects.toThrow(/Unrecognized list response/);
+    for (const empty of [() => new Response('null'), () => new Response(null, { status: 204 })]) expect((await list(empty)).data).toEqual([]);
+  });
+
+  it('a count that the rows disprove, or the length of a full page, does not end a scan', async () => {
+    const hasMore = (async (r: Response) => { const data = await r.json(); return { data, total: data.length + (data.length === 100 ? 1 : 0) }; }) as never;
+    const sort = [{ id: 'priority', desc: true }];
+    expect((await serve(many(350), SERVERS['as asked']!, { parseList: hasMore }).provider.getList({ sort })).total).toBe(350);
+    const fetch = async (url: string) => {
+      const { rows } = SERVERS['as asked']!(many(250), { page: Number(/page=(\d+)/.exec(url)![1]), pageSize: 100 });
+      return new Response(JSON.stringify({ data: rows, total: rows.length }));
+    };
+    const provider = createHttpProvider<Item>({ baseUrl: '/s', fetch, capabilities: { serverPagination: true } });
+    expect((await provider.getList({ sort })).total).toBe(250);
+  });
+
+  it('an extra request that brings no answer does not cost the page', async () => {
+    const page3 = (fail: (page: string) => Promise<Response> | Response) =>
+      createHttpProvider<Item>({ baseUrl: '/s', capabilities: { serverPagination: true }, fetch: async (url) => {
+        const page = /page=(\d+)/.exec(url)![1]!;
+        return page === '3' ? new Response(JSON.stringify(many(5))) : fail(page);
+      } }).getList(at(3, 10));
+    expect((await page3(() => Promise.reject(new TypeError('fetch failed')))).total).toBe(31);
+    expect((await page3(() => new Response('{"error":"no such page"}'))).total).toBe(31);
+    expect((await page3((p) => (p === '4' ? new Response('[]') : new Response('slow', { status: 429 })))).total).toBe(25);
+  });
+
+  it('tells rows apart by the content of an object id, and keeps what repeats within one page', async () => {
+    const oid = many(30).map((r) => ({ ...r, id: { $oid: r.id } }) as never);
+    const { provider, calls } = serve(oid, (all) => ({ rows: all }));
+    expect((await provider.getList({ sort: [{ id: 'priority', desc: true }] })).data).toHaveLength(30);
+    expect(calls.length).toBeLessThan(5);
+    const twice = [many(1)[0]!, many(1)[0]!];
+    expect((await serve(twice, SERVERS['as asked']!).provider.getList({ sort: [{ id: 'priority', desc: true }] })).data).toHaveLength(2);
+  });
+
+  it('a request the server refuses at every size surfaces its first refusal', async () => {
+    const fetch = async () => new Response('{"error":"unknown field foo"}', { status: 400 });
+    const toQuery = (p: { pagination?: { page: number } }) => new URLSearchParams({ page: String(p.pagination!.page) });
+    const provider = createHttpProvider<Item>({ baseUrl: '/s', fetch, toQuery, capabilities: { serverPagination: true } });
+    await expect(provider.getList({ sort: [{ id: 'priority', desc: true }] })).rejects.toThrow(/unknown field foo/);
+  });
+
+  it.each(['null', '{"data":null}'])('an empty page written as %j ends the list', async (body) => {
     const fetch = async (url: string) => new Response(/page=1&/.test(url) ? JSON.stringify(many(3)) : body);
     const provider = createHttpProvider<Item>({ baseUrl: '/s', fetch, capabilities: { serverPagination: true } });
     expect(await provider.getList(at(1, 10))).toEqual({ data: many(3), total: 3 });
@@ -477,6 +522,22 @@ describe('createHttpProvider — a paginating server (#16, #17)', () => {
     await expect(serve(many(20), SERVERS['400 past the end']!, { withTotal: true }).provider.getList(at(9, 10))).rejects.toMatchObject({ status: 400 });
     expect(await serve(many(20), SERVERS['400 past the end']!, { withTotal: true }).provider.getList(at(3, 10))).toEqual({ data: [], total: 20 });
     await expect(serve(many(200), window50).provider.getList(at(1, 60))).rejects.toMatchObject({ status: 400 });
+    // Without a total it cannot be told from the end: it says so.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const silent = serve(many(200), window50);
+      expect((await silent.provider.getList(at(6, 10))).data).toEqual([]);
+      expect(warn).toHaveBeenLastCalledWith(expect.stringMatching(/page 6 was refused.*HTTP 400/));
+      const scan = createHttpProvider<Item>({ baseUrl: '/s', scanPageSize: 25, capabilities: { serverPagination: true }, fetch: async (url) => {
+        const q = new URL(url, 'http://h').searchParams;
+        const { rows, status = 200 } = window50(many(200), { page: Number(q.get('page')), pageSize: Number(q.get('pageSize')) });
+        return new Response(JSON.stringify(rows), { status });
+      } });
+      expect((await scan.getList({ sort: [{ id: 'priority', desc: true }] })).data).toHaveLength(50);
+      expect(warn).toHaveBeenLastCalledWith(expect.stringMatching(/page 3 was refused/));
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('rows left out after paging do not make a scan skip pages', async () => {
