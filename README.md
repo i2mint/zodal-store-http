@@ -230,7 +230,7 @@ id — extension and all — is what a `<video>`, a CDN and a human all want.
 | `urlFor` (may be async — presigning is a round-trip) | whatever it returns; wins over `publicBaseUrl` |
 
 `getContent()` fetches **the same URL `getUrl()` returns** — one rule, not two.
-**Writes always go to `baseUrl`**, whatever the read strategy: you cannot `PUT` to a CDN.
+**Writes go to `baseUrl`**, whatever the read strategy (you cannot `PUT` to a CDN), unless `uploadUrlFor` gives each upload an address of its own: see [Uploading without storage credentials](#uploading-without-storage-credentials-and-write-options). Deletes always go to `baseUrl`.
 
 `getUrl()` here essentially never returns `null` (the signature allows it because other
 adapters — in-memory, IndexedDB — genuinely cannot name a URL). An HTTP backend can always

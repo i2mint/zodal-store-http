@@ -16,7 +16,9 @@
  * `https://bucket.s3.../osoto-gari.mp4`. The components never learn that the bytes moved.
  *
  * Reads may be redirected away from the backend (`publicBaseUrl` / `urlFor` — a CDN, a
- * bucket, a presigner). **Writes always go to `baseUrl`**: you cannot `PUT` to a CDN.
+ * bucket, a presigner). **Writes go to `baseUrl`**, not where the reads go (you cannot `PUT` to a
+ * CDN), unless `uploadUrlFor` gives each upload an address of its own, such as a presigned `PUT`.
+ * Deletes always go to `baseUrl`.
  *
  * @example
  * ```typescript
@@ -222,7 +224,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     return joinUrl(base, ...contentSegments(id, field));
   }
 
-  /** Where the bytes are *written* to. Always the backend — you cannot PUT to a CDN. */
+  /** Where the backend takes the bytes, and the deletes; `uploadUrlFor` may send the bytes elsewhere. */
   function writeUrl(id: string, field: string): string {
     return joinUrl(baseUrl, ...contentSegments(id, field));
   }
