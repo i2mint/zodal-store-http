@@ -270,12 +270,12 @@ const images = createHttpBlobProvider({
 await images.setContent('sg_3f2a.svg', 'image', svg, {
   mimeType: 'image/svg+xml',
   cacheControl: 'public, max-age=31536000, immutable',
-  ifAbsent: true,                               // If-None-Match: *; a 412 returns the stored ref
+  ifAbsent: true,                               // If-None-Match: *; a 412 returns the stored ref (a 409 too, if it is there)
 });
 await images.headContent('sg_3f2a.svg', 'image'); // HEAD: { url, mimeType, size } or null, no bytes
 ```
 
-The upload request carries only the headers `uploadUrlFor` returns (plus `Content-Type`), never `init`'s auth headers or cookies, and goes through `uploadFetch` (default `globalThis.fetch`), not your `fetch` wrapper. `uploadUrlFor` needs `urlFor` or `publicBaseUrl` so reads find the bytes. `validateContent` spares the user a failed upload; the server must still validate what it accepts. With `conditionalWrites: true` (the target honours `If-None-Match`, as S3/R2/GCS presigned PUTs do) `ifAbsent` is atomic and a 412/409 means "already stored"; by default it also checks with a HEAD first and is reported as `best-effort`. Ids of `.`, `..` or empty are refused: they cannot name an item in a URL path.
+The upload request carries only the headers `uploadUrlFor` returns (plus `Content-Type`), never `init`'s auth headers or cookies, and goes through `uploadFetch` (default `globalThis.fetch`), not your `fetch` wrapper. `uploadUrlFor` needs `urlFor` or `publicBaseUrl` so reads find the bytes. `validateContent` spares the user a failed upload; the server must still validate what it accepts. With `conditionalWrites: true` (the target honours `If-None-Match`, as S3/R2/GCS presigned PUTs do) `ifAbsent` is atomic and a 412 means "already stored"; by default it also checks with a HEAD first and is reported as `best-effort`. A 409 means it only when the content is then found there: S3 answers it to one of two writes at once, WebDAV when the folder does not exist. Reads say what is stored, so a CDN at `publicBaseUrl` that goes on answering 404 for a while after an upload makes `ifAbsent` write again: with such a CDN, have the write target honour `If-None-Match` and set `conditionalWrites` (a 409 then rejects while the CDN does not have the content: repeat the write). Ids of `.`, `..` or empty are refused: they cannot name an item in a URL path.
 
 ## Use from a menu
 

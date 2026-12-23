@@ -145,8 +145,9 @@ export interface ContentWriteOptions {
   cacheControl?: string;
   /**
    * Write only when nothing is stored: sent as `If-None-Match: *`; a 412 answer means the
-   * content already exists, and the existing content's reference is returned. The server (or
-   * storage) must honour `If-None-Match`; S3 and R2 do for PUT.
+   * content already exists, and the existing content's reference is returned. So does a 409 when
+   * the content is found there; else it rejects. The server (or storage) must honour
+   * `If-None-Match`; S3 and R2 do for PUT.
    */
   ifAbsent?: boolean;
   /** Recorded on the returned reference. */
@@ -257,12 +258,10 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
         await httpRequest(doFetch, { method: writeMethod, url: writeUrl(id, field), init, body, headers });
       }
     } catch (err) {
-      // 412: the precondition failed, so content is there. 409: S3's ConditionalRequestConflict,
-      // a concurrent conditional write of the same key won. Either way: already stored. No HEAD
-      // here (a presigned GET answers HEAD with 403), so the reference carries only the URL.
-      if (opts.ifAbsent && err instanceof HttpError && (err.status === 412 || err.status === 409)) {
-        return { _tag: 'ContentRef', field, itemId: id, url: await readUrl(id, field) };
-      }
+      // 412: the precondition failed, so content is there. 409: from S3 another write of the same key
+      // was under way (ConditionalRequestConflict), from WebDAV there is no such folder: look.
+      const isStored = opts.ifAbsent && err instanceof HttpError && (err.status === 412 || (err.status === 409 && (await isFound(id, field))));
+      if (isStored) return { _tag: 'ContentRef', field, itemId: id, url: await readUrl(id, field) };
       throw err;
     }
     return {
@@ -292,6 +291,27 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     const length = response.headers.get('Content-Length');
     if (length !== null && /^\d+$/.test(length)) ref.size = Number(length);
     return ref;
+  }
+
+  /**
+   * Is content there, for certain? A presigned GET answers a HEAD with 403, so its first byte is asked for
+   * then. What cannot be read is not known to be there.
+   */
+  async function isFound(id: string, field: string): Promise<boolean> {
+    try {
+      return (await headBlob(id, field)) !== null;
+    } catch {
+      let response: Response;
+      try {
+        response = await httpRequest(doFetch, { method: 'GET', url: await readUrl(id, field), init, headers: { Range: 'bytes=0-0' } });
+      } catch (err) {
+        if (init?.signal?.aborted) throw err;
+        return err instanceof HttpError && err.status === 416; // there, and empty
+      }
+      // A server that ignores the range sends it all. Not waited for: it need not settle, nor can every body be cancelled.
+      void (async () => response.body?.cancel?.())().catch(() => {});
+      return true;
+    }
   }
 
   async function getBlob(id: string, field: string): Promise<Uint8Array> {
@@ -373,6 +393,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     },
 
     async create(data: Partial<T>): Promise<T> {
+      if (data[idField] == null) throw new Error(`createHttpBlobProvider: content cannot be stored without an id (the data has no '${idField}')`);
       const id = String(data[idField]);
       await writeContentFields(id, data as Record<string, unknown>, { isNew: true });
       return { [idField]: id } as unknown as T;
