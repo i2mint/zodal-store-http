@@ -61,6 +61,11 @@ describe('a 409 to a write with ifAbsent', () => {
     const sure = make({}, (method) => (method === 'PUT' ? status(409) : method === 'HEAD' ? status(403) : body), { conditionalWrites: true });
     expect(await sure.provider.setContent('a', 'img', 'mine', ifAbsent)).toMatchObject({ itemId: 'a' });
 
+    // A `fetch` that logs a clone it never reads: cancelling the other half does not settle.
+    const logged = () => { const answer = new Response('stored'); answer.clone(); return answer; };
+    const slow = make({}, (method) => (method === 'PUT' ? status(409) : method === 'HEAD' ? status(403) : logged()), { conditionalWrites: true });
+    expect(await slow.provider.setContent('a', 'img', 'mine', ifAbsent)).toMatchObject({ itemId: 'a' });
+
     const stop = new AbortController();
     const abort = Object.assign(new Error('stopped'), { name: 'AbortError' });
     const stopped = make({}, (method) => {

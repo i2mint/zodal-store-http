@@ -308,8 +308,8 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
         if (init?.signal?.aborted) throw err;
         return err instanceof HttpError && err.status === 416; // there, and empty
       }
-      // A server that ignores the range sends it all. Not every `fetch` has a body that can be cancelled.
-      await Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      // A server that ignores the range sends it all. Not waited for: it need not settle, nor can every body be cancelled.
+      void (async () => response.body?.cancel?.())().catch(() => {});
       return true;
     }
   }
