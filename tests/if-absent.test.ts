@@ -53,6 +53,24 @@ describe('a 409 to a write with ifAbsent', () => {
     }
   });
 
+  it('takes a first byte from a fetch whose body cannot be cancelled, and passes an abort on', async () => {
+    const body = { ok: true, status: 200, headers: new Headers(), body: {} } as unknown as Response;
+    const plain = make({}, (method) => (method === 'PUT' ? status(409) : method === 'HEAD' ? status(403) : body));
+    // Without conditionalWrites the first look, a HEAD, rejects already.
+    await expect(plain.provider.setContent('a', 'img', 'mine', ifAbsent)).rejects.toMatchObject({ status: 403 });
+    const sure = make({}, (method) => (method === 'PUT' ? status(409) : method === 'HEAD' ? status(403) : body), { conditionalWrites: true });
+    expect(await sure.provider.setContent('a', 'img', 'mine', ifAbsent)).toMatchObject({ itemId: 'a' });
+
+    const stop = new AbortController();
+    const abort = Object.assign(new Error('stopped'), { name: 'AbortError' });
+    const stopped = make({}, (method) => {
+      if (method === 'PUT') return status(409);
+      stop.abort();
+      return abort;
+    }, { conditionalWrites: true, init: { signal: stop.signal } });
+    await expect(stopped.provider.setContent('a', 'img', 'mine', ifAbsent)).rejects.toBe(abort);
+  });
+
   it('is an error without ifAbsent', async () => {
     const { provider } = make({ '/api/img/a': 'theirs' }, (method) => (method === 'PUT' ? status(409) : undefined));
     await expect(provider.setContent('a', 'img', 'mine')).rejects.toMatchObject({ status: 409 });
@@ -60,33 +78,11 @@ describe('a 409 to a write with ifAbsent', () => {
 });
 
 describe('a CDN that does not have an upload yet', () => {
-  const publicBaseUrl = 'https://cdn.example';
-
-  it('does not make it absent: ifAbsent keeps it, and headContent finds it', async () => {
-    const { provider, held } = make({ '/api/img/a': 'first' }, () => undefined, { publicBaseUrl });
-    expect(await provider.setContent('a', 'img', 'second', ifAbsent)).toMatchObject({ url: 'https://cdn.example/a', size: 5 });
-    expect(await provider.headContent('a', 'img')).toMatchObject({ url: 'https://cdn.example/a', size: 5 });
-    expect(await provider.headContent('b', 'img')).toBeNull();
+  it('conditionalWrites leaves the answer to the target of the write', async () => {
+    const { provider, backend, held } = make({ '/api/img/a': 'first' }, () => undefined, { publicBaseUrl: 'https://cdn.example', conditionalWrites: true });
+    expect(await provider.setContent('a', 'img', 'second', ifAbsent)).toMatchObject({ url: 'https://cdn.example/a' });
     expect(held()).toEqual({ '/api/img/a': 'first' });
-  });
-
-  it.each([403, 404, 405, 501])('a backend that answers a HEAD with %i knows of nothing', async (code) => {
-    const { provider, held } = make({}, (method, url) => (method === 'HEAD' && url.startsWith('/api') ? status(code) : undefined), { publicBaseUrl });
-    expect(await provider.headContent('a', 'img')).toBeNull();
-    await provider.setContent('a', 'img', 'new', ifAbsent);
-    expect(held()).toEqual({ '/api/img/a': 'new' });
-  });
-
-  it.each([503, new TypeError('fetch failed')])('a backend that fails (%s) is not taken to have nothing', async (failure) => {
-    const { provider, held } = make({ '/api/img/a': 'first' }, (method, url) => (method === 'HEAD' && url.startsWith('/api') ? (failure instanceof Error ? failure : status(failure)) : undefined), { publicBaseUrl });
-    await expect(provider.setContent('a', 'img', 'second', ifAbsent)).rejects.toThrow();
-    expect(held()).toEqual({ '/api/img/a': 'first' });
-  });
-
-  it('is asked alone when uploads go elsewhere', async () => {
-    const { provider, backend } = make({}, () => undefined, { publicBaseUrl, uploadUrlFor: () => ({ url: 'https://s3/a' }) });
-    expect(await provider.headContent('a', 'img')).toBeNull();
-    expect(backend.urls()).toEqual(['https://cdn.example/a']);
+    expect(backend.callsOfMethod('HEAD')).toEqual([]);
   });
 });
 

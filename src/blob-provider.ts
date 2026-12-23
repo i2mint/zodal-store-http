@@ -275,14 +275,16 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     };
   }
 
-  /**
-   * Is content stored, and where? A HEAD on the read URL; `null` on 404/410. A CDN may go on answering 404
-   * for a while after an upload, so the backend that took the upload is asked then too.
-   */
+  /** Is content stored, and where? A HEAD on the read URL; `null` on 404/410. */
   async function headBlob(id: string, field: string): Promise<ContentRef | null> {
     const url = await readUrl(id, field);
-    const response = (await head(url)) ?? (await headAtOrigin(id, field, url));
-    if (!response) return null;
+    let response: Response;
+    try {
+      response = await httpRequest(doFetch, { method: 'HEAD', url, init });
+    } catch (err) {
+      if (isMissingBlob(err)) return null;
+      throw err;
+    }
     const ref: ContentRef = { _tag: 'ContentRef', field, itemId: id, url };
     const type = response.headers.get('Content-Type');
     if (type) ref.mimeType = type;
@@ -291,40 +293,24 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     return ref;
   }
 
-  /** The answer to a HEAD; `null` when nothing is stored there. */
-  async function head(url: string): Promise<Response | null> {
-    try {
-      return await httpRequest(doFetch, { method: 'HEAD', url, init });
-    } catch (err) {
-      if (isMissingBlob(err)) return null;
-      throw err;
-    }
-  }
-
-  /** The same, asked of `baseUrl` when it takes the uploads and is not where reads go. One that answers no HEAD knows of nothing. */
-  async function headAtOrigin(id: string, field: string, readFrom: string): Promise<Response | null> {
-    const url = writeUrl(id, field);
-    if (uploadUrlFor || url === readFrom) return null;
-    try {
-      return await head(url);
-    } catch (err) {
-      if (err instanceof HttpError && (err.status < 500 || err.status === 501)) return null;
-      throw err;
-    }
-  }
-
-  /** Is content there, for certain? A presigned GET answers a HEAD with 403, so its first byte is asked for then. */
+  /**
+   * Is content there, for certain? A presigned GET answers a HEAD with 403, so its first byte is asked for
+   * then. What cannot be read is not known to be there.
+   */
   async function isFound(id: string, field: string): Promise<boolean> {
     try {
       return (await headBlob(id, field)) !== null;
     } catch {
+      let response: Response;
       try {
-        const response = await httpRequest(doFetch, { method: 'GET', url: await readUrl(id, field), init, headers: { Range: 'bytes=0-0' } });
-        await response.body?.cancel();
-        return true;
+        response = await httpRequest(doFetch, { method: 'GET', url: await readUrl(id, field), init, headers: { Range: 'bytes=0-0' } });
       } catch (err) {
+        if (init?.signal?.aborted) throw err;
         return err instanceof HttpError && err.status === 416; // there, and empty
       }
+      // A server that ignores the range sends it all. Not every `fetch` has a body that can be cancelled.
+      await Promise.resolve(response.body?.cancel?.()).catch(() => {});
+      return true;
     }
   }
 
