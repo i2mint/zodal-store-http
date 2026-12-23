@@ -77,7 +77,7 @@ export interface HttpBlobProviderOptions {
    * Serve reads from somewhere other than `baseUrl` — a CDN origin, a public bucket.
    *
    * `getUrl()` (and therefore `getContent()`) then resolves against this instead:
-   * `${publicBaseUrl}/{contentPath}`. Writes still go to `baseUrl`.
+   * `${publicBaseUrl}/{contentPath}`. Writes still go to `baseUrl`, unless `uploadUrlFor` gives an address.
    */
   publicBaseUrl?: string;
   /**
@@ -201,8 +201,8 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
    *
    * With a single content field the field name carries no information, and a URL that
    * ends in the id — extension and all — is what a `<video>`, a CDN and a human all want.
-   * Reads and writes both use this path, against `publicBaseUrl`/`urlFor` and `baseUrl`
-   * respectively.
+   * Reads use this path at `publicBaseUrl` (or `baseUrl`), writes and deletes at `baseUrl`;
+   * `urlFor` and `uploadUrlFor` give a whole address instead.
    */
   function contentSegments(id: string, field: string): string[] {
     return contentFields.length === 1 ? [id] : [id, field];

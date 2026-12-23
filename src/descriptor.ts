@@ -166,7 +166,7 @@ export const blobDescriptor = defineProviderDescriptor({
     idField,
     fetch: fetchOption,
     init,
-    publicBaseUrl: z.string().min(1).optional().meta({ description: 'Serve reads from here (a CDN, a public bucket); writes still go to baseUrl.' }),
+    publicBaseUrl: z.string().min(1).optional().meta({ description: 'Serve reads from here (a CDN, a public bucket); writes still go to baseUrl, unless uploadUrlFor gives an address.' }),
     urlFor: fn<(id: string, field: string) => string | Promise<string>>('Resolve a read URL (may presign); supply in code. Wins over publicBaseUrl.'),
     writeMethod: z.enum(['PUT', 'POST']).optional().meta({ description: "HTTP method that writes content. Default: 'PUT'." }),
     contentTypeFor: fn<(id: string, field: string, content: unknown) => string | undefined>('Override the Content-Type of a write; supply in code.'),
