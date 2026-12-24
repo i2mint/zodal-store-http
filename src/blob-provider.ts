@@ -77,7 +77,7 @@ export interface HttpBlobProviderOptions {
    * Serve reads from somewhere other than `baseUrl` — a CDN origin, a public bucket.
    *
    * `getUrl()` (and therefore `getContent()`) then resolves against this instead:
-   * `${publicBaseUrl}/{contentPath}`. Writes still go to `baseUrl`, unless `uploadUrlFor` gives an address.
+   * `${publicBaseUrl}/{contentPath}`. Writes still go to `baseUrl`, unless `uploadUrlFor` is set.
    */
   publicBaseUrl?: string;
   /**

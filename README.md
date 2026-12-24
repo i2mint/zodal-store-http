@@ -213,7 +213,7 @@ await clips.setContent('uchi-mata.mp4', 'clip', bytes);  // → PUT, returns a C
 
 ### The path rule
 
-One rule, used by reads *and* writes:
+One rule, used by reads *and* writes (but `urlFor` and `uploadUrlFor` give a whole address of their own):
 
 - **one** content field → `{base}/{id}` — e.g. `/api/kodokan/clips/osoto-gari.mp4`
 - **many** content fields → `{base}/{id}/{field}` — e.g. `/api/docs/blobs/42/thumbnail`
