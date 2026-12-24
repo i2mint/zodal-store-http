@@ -16,7 +16,9 @@
  * `https://bucket.s3.../osoto-gari.mp4`. The components never learn that the bytes moved.
  *
  * Reads may be redirected away from the backend (`publicBaseUrl` / `urlFor` — a CDN, a
- * bucket, a presigner). **Writes always go to `baseUrl`**: you cannot `PUT` to a CDN.
+ * bucket, a presigner). **Writes go to `baseUrl`**, not where the reads go (you cannot `PUT` to a
+ * CDN), unless `uploadUrlFor` gives each upload an address of its own, such as a presigned `PUT`.
+ * Deletes always go to `baseUrl`.
  *
  * @example
  * ```typescript
@@ -75,7 +77,7 @@ export interface HttpBlobProviderOptions {
    * Serve reads from somewhere other than `baseUrl` — a CDN origin, a public bucket.
    *
    * `getUrl()` (and therefore `getContent()`) then resolves against this instead:
-   * `${publicBaseUrl}/{contentPath}`. Writes still go to `baseUrl`.
+   * `${publicBaseUrl}/{contentPath}`. Writes still go to `baseUrl`, unless `uploadUrlFor` is set.
    */
   publicBaseUrl?: string;
   /**
@@ -199,8 +201,8 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
    *
    * With a single content field the field name carries no information, and a URL that
    * ends in the id — extension and all — is what a `<video>`, a CDN and a human all want.
-   * Reads and writes both use this path, against `publicBaseUrl`/`urlFor` and `baseUrl`
-   * respectively.
+   * Reads use this path at `publicBaseUrl` (or `baseUrl`), writes and deletes at `baseUrl`;
+   * `urlFor` and `uploadUrlFor` give a whole address instead.
    */
   function contentSegments(id: string, field: string): string[] {
     return contentFields.length === 1 ? [id] : [id, field];
@@ -222,7 +224,7 @@ export function createHttpBlobProvider<T extends Record<string, any>>(
     return joinUrl(base, ...contentSegments(id, field));
   }
 
-  /** Where the bytes are *written* to. Always the backend — you cannot PUT to a CDN. */
+  /** Where the backend takes the bytes, and the deletes; `uploadUrlFor` may send the bytes elsewhere. */
   function writeUrl(id: string, field: string): string {
     return joinUrl(baseUrl, ...contentSegments(id, field));
   }
