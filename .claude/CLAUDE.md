@@ -38,8 +38,9 @@ Break any of these and the package stops being worth having:
 2. **One path rule, shared by reads and writes.** Single content field -> `{base}/{id}`;
    multiple -> `{base}/{id}/{field}`. `getContent()` fetches exactly the URL `getUrl()`
    returns.
-3. **Reads may be redirected (`publicBaseUrl` / `urlFor`); writes always go to `baseUrl`.**
-   You cannot `PUT` to a CDN.
+3. **Reads may be redirected (`publicBaseUrl` / `urlFor`); writes go to `baseUrl`, unless
+   `uploadUrlFor` gives each upload an address of its own.** You cannot `PUT` to a CDN. Deletes
+   always go to `baseUrl`.
 4. **`urlFor` may be async** (presigning is a round-trip) -- always `await` it. Forgetting
    is the classic bug: the field silently holds a pending Promise and `ref.url` reads
    `undefined`.
